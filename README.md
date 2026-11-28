@@ -7,14 +7,7 @@ FissionOpt searches for reactor layouts for the **pre-overhaul NuclearCraft** ru
 - A C23 compiler and Make
 - [inih](https://github.com/benhoyt/inih), the INI parser
 
-Fetch inih into `deps/inih` (the default used by the Makefile) and build:
-
-```sh
-git clone https://github.com/benhoyt/inih deps/inih
-make
-```
-
-Or run `make deps` to clone it automatically. Override `INI_DIR` when it is located elsewhere. The neural network is built into FissionOpt (a 3-layer MLP trained with analytic backpropagation and Adam), so no other libraries are required.
+The neural network is built into FissionOpt (a 3-layer MLP trained with analytic backpropagation and Adam), so no other libraries are required.
 
 ## Usage
 
