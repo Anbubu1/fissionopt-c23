@@ -350,10 +350,10 @@ int main(int argc, char **argv) {
     }
 
     const Evaluation *eval = &opt.best.value;
-    (void)fprintf(stderr, "\nalgorithm: pre-overhaul\nsteps: %"PRIu64"\nepisode: %d\nstage: %d\niteration: %d\ndimensions: [%d, %d, %d]\nmetrics:\n - power: %.10g\n - heat: %.10g\n - cooling: %.10g\n - net_heat: %.10g\n - duty_cycle: %.10g\n - average_power: %.10g\n - average_breeding: %.10g\n - efficiency: %.10g%%\n",
+    (void)fprintf(stderr, "\nalgorithm: pre-overhaul\nsteps: %"PRIu64"\nepisode: %d\nstage: %d\niteration: %d\ndimensions: [%d, %d, %d]\nmetrics:\n - power: %.10g\n - heat: %.10g\n - cooling: %.10g\n - net_heat: %.10g\n - duty_cycle: %.10g%%\n - average_power: %.10g\n - average_breeding: %.10g\n - efficiency: %.10g%%\n",
             opt.total_steps, opt.n_episode, opt.n_stage, opt.n_iteration,
             settings.size_x, settings.size_y, settings.size_z, eval->power, eval->heat, eval->cooling,
-            eval->net_heat, eval->duty_cycle, eval->avg_power, eval->avg_breed, eval->efficiency * 100.0);
+            eval->net_heat, eval->duty_cycle * 100, eval->avg_power, eval->avg_breed, eval->efficiency * 100.0);
 
     opt_destroy(&opt);
     return exit_status;
