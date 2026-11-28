@@ -1,6 +1,0 @@
-[submodule "inih"]
-	path = inih
-	url = https://github.com/benhoyt/inih
-[submodule "deps/inih"]
-	path = deps/inih
-	url = https://github.com/benhoyt/inih
