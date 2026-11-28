@@ -14,6 +14,42 @@ static const double default_rates[TILE_CELL] = {
 };
 
 typedef struct {
+    const char *name;
+    double power;
+    double heat;
+} FuelPreset;
+
+static const FuelPreset fuel_presets[] = {
+#include "fuel_presets.inc"
+};
+
+int settings_set_fuel_type(Settings *settings, const char *fuel_type, char *error, size_t error_size) {
+    if (!settings || !fuel_type || !fuel_type[0]) {
+        if (error && error_size) (void)snprintf(error, error_size, "fuel type must be a non-empty preset name");
+        return -1;
+    }
+    for (size_t i = 0; i < sizeof(fuel_presets) / sizeof(fuel_presets[0]); ++i) {
+        if (!strcasecmp(fuel_type, fuel_presets[i].name)) {
+            settings->fuel_base_power = fuel_presets[i].power;
+            settings->fuel_base_heat = fuel_presets[i].heat;
+            if (error && error_size) error[0] = '\0';
+            return 0;
+        }
+    }
+    if (error && error_size) (void)snprintf(error, error_size, "unknown fuel type '%s'", fuel_type);
+    return -1;
+}
+
+void print_fuel_types(FILE *stream) {
+    if (!stream) return;
+    (void)fputs("Valid fuel types (name: base power, base heat):\n", stream);
+    for (size_t i = 0; i < sizeof(fuel_presets) / sizeof(fuel_presets[0]); ++i) {
+        (void)fprintf(stream, "  %-24s %.10g, %.10g\n",
+            fuel_presets[i].name, fuel_presets[i].power, fuel_presets[i].heat);
+    }
+}
+
+typedef struct {
     Settings *settings;
     char error[256];
 } IniContext;

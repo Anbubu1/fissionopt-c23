@@ -8,6 +8,11 @@ static size_t volume_of(const Settings *s) {
     return (size_t)s->size_x * (size_t)s->size_y * (size_t)s->size_z;
 }
 
+static int evaluate_sample(Opt *opt, Sample *sample) {
+    if (opt->total_evaluations != UINT64_MAX) ++opt->total_evaluations;
+    return evaluator_run(&opt->evaluator, sample->state, &sample->value);
+}
+
 static bool feasible(const Opt *opt, const Evaluation *x) {
     return !opt->settings->ensure_heat_neutral || x->net_heat <= 0.0;
 }
@@ -65,15 +70,51 @@ static void shuffle_coords(Opt *opt) {
     }
 }
 
-static int choose_random_allowed_tile(Opt *opt, const Sample *sample, int n_sym, bool include_air) {
+static int choose_random_allowed_tile_except(Opt *opt, const Sample *sample, int n_sym,
+        bool include_air, int excluded_tile) {
     int choices[TILE_COUNT + 1];
     int count = 0;
-    if (include_air) choices[count++] = TILE_AIR;
+    if (include_air && excluded_tile != TILE_AIR) choices[count++] = TILE_AIR;
     for (int tile = 0; tile < TILE_COUNT; ++tile) {
-        if (sample->limit[tile] < 0 || sample->limit[tile] >= n_sym) choices[count++] = tile;
+        if (tile != excluded_tile && (sample->limit[tile] < 0 || sample->limit[tile] >= n_sym))
+            choices[count++] = tile;
     }
     if (count == 0) return -1;
     return choices[pcg32_bounded(&opt->rng, (uint32_t)count)];
+}
+
+static int choose_random_allowed_tile(Opt *opt, const Sample *sample, int n_sym, bool include_air) {
+    return choose_random_allowed_tile_except(opt, sample, n_sym, include_air, -1);
+}
+
+static int mutate_coordinate(Opt *opt, Sample *sample, Coord c) {
+    const int n_sym = get_n_sym(opt, c.x, c.y, c.z);
+    const int old_tile = sample->state[state_index(opt->settings, c.x, c.y, c.z)];
+    if (old_tile != TILE_AIR) sample->limit[old_tile] += n_sym;
+
+    const int new_tile = choose_random_allowed_tile_except(opt, sample, n_sym, true, old_tile);
+    if (new_tile < 0) {
+        if (old_tile != TILE_AIR) sample->limit[old_tile] -= n_sym;
+        return 0;
+    }
+    if (new_tile != TILE_AIR) sample->limit[new_tile] -= n_sym;
+    set_tile_with_sym(opt, sample, c.x, c.y, c.z, new_tile);
+    return 1;
+}
+
+static void swap_samples(Sample *a, Sample *b) {
+    int *state_tmp = a->state;
+    a->state = b->state;
+    b->state = state_tmp;
+
+    int limits_tmp[TILE_COUNT];
+    memcpy(limits_tmp, a->limit, sizeof(limits_tmp));
+    memcpy(a->limit, b->limit, sizeof(a->limit));
+    memcpy(b->limit, limits_tmp, sizeof(b->limit));
+
+    Evaluation value_tmp = a->value;
+    a->value = b->value;
+    b->value = value_tmp;
 }
 
 static int restart(Opt *opt) {
@@ -90,7 +131,7 @@ static int restart(Opt *opt) {
         opt->parent.limit[new_tile] -= n_sym;
         set_tile_with_sym(opt, &opt->parent, c.x, c.y, c.z, new_tile);
     }
-    return evaluator_run(&opt->evaluator, opt->parent.state, &opt->parent.value);
+    return evaluate_sample(opt, &opt->parent);
 }
 
 static int mutate_and_evaluate(Opt *opt, Sample *sample, int x, int y, int z) {
@@ -101,12 +142,75 @@ static int mutate_and_evaluate(Opt *opt, Sample *sample, int x, int y, int z) {
     if (new_tile < 0) return -1;
     if (new_tile != TILE_AIR) sample->limit[new_tile] -= n_sym;
     set_tile_with_sym(opt, sample, x, y, z, new_tile);
-    return evaluator_run(&opt->evaluator, sample->state, &sample->value);
+    return evaluate_sample(opt, sample);
+}
+
+static double heuristic_fitness(const Opt *opt, const Sample *sample) {
+    const double score = raw_fitness(opt, &sample->value);
+    if (feasible(opt, &sample->value)) return score;
+    const double excess = fmax(0.0, sample->value.net_heat) / opt->settings->fuel_base_heat;
+    return score - excess * (1.0 + fabs(score)) * 10.0;
+}
+
+static int update_best(Opt *opt, const Sample *candidate) {
+    if (!feasible(opt, &candidate->value) ||
+        raw_fitness(opt, &candidate->value) <= raw_fitness(opt, &opt->best.value)) return 0;
+    if (sample_copy(&opt->best, candidate, opt->settings)) return -1;
+    for (size_t i = 0; i < opt->best.value.invalid_count; ++i) {
+        const Coord c = opt->best.value.invalid_tiles[i];
+        opt->best.state[state_index(opt->settings, c.x, c.y, c.z)] = TILE_AIR;
+    }
+    opt->best_changed = true;
+    return 1;
+}
+
+static int compare_double(const void *a, const void *b) {
+    const double x = *(const double *)a;
+    const double y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static int calibrate_sa_temperature(Opt *opt) {
+    enum { CALIBRATION_SAMPLES = 32 };
+    double drops[CALIBRATION_SAMPLES];
+    size_t drop_count = 0U;
+    Sample *candidate = &opt->children[0];
+
+    for (int i = 0; i < CALIBRATION_SAMPLES; ++i) {
+        if (sample_copy(candidate, &opt->parent, opt->settings)) return -1;
+        const size_t index = (size_t)pcg32_bounded(&opt->rng, (uint32_t)opt->allowed_count);
+        (void)mutate_coordinate(opt, candidate, opt->allowed_coords[index]);
+        if (evaluate_sample(opt, candidate)) return -1;
+        const int improved_best = update_best(opt, candidate);
+        if (improved_best < 0) return -1;
+        const double candidate_fitness = heuristic_fitness(opt, candidate);
+        if (candidate_fitness < opt->parent_fitness) {
+            drops[drop_count++] = opt->parent_fitness - candidate_fitness;
+        }
+    }
+
+    double typical_drop = 0.01 * (1.0 + fabs(opt->parent_fitness));
+    if (drop_count) {
+        qsort(drops, drop_count, sizeof(drops[0]), compare_double);
+        typical_drop = drops[drop_count / 2U];
+    }
+    opt->sa_initial_temperature = typical_drop / 1.6094379124341003; /* 80% acceptance at the typical loss. */
+    if (!isfinite(opt->sa_initial_temperature) || opt->sa_initial_temperature < 1e-12)
+        opt->sa_initial_temperature = 1e-6 * (1.0 + fabs(opt->parent_fitness));
+    opt->sa_temperature = opt->sa_initial_temperature;
+    opt->sa_stagnation = 0U;
+    return 0;
 }
 
 int opt_init(Opt *opt, const Settings *settings, uint64_t seed) {
+    return opt_init_heuristic(opt, settings, seed, HEURISTIC_MLP);
+}
+
+int opt_init_heuristic(Opt *opt, const Settings *settings, uint64_t seed, Heuristic heuristic) {
     memset(opt, 0, sizeof(*opt));
     opt->settings = settings;
+    opt->heuristic = heuristic;
+    opt->vns_neighborhood = 1;
     pcg32_seed(&opt->rng, seed, UINT64_C(0xda3e39cb94b95bdb));
     if (evaluator_init(&opt->evaluator, settings)) goto fail;
     const size_t volume = volume_of(settings);
@@ -127,7 +231,7 @@ int opt_init(Opt *opt, const Settings *settings, uint64_t seed) {
     opt->max_converge = cap * 16;
     opt->best_changed = true;
     if (restart(opt)) goto fail;
-    if (settings->use_neural_net) {
+    if (heuristic == HEURISTIC_MLP && settings->use_neural_net) {
         int n_features = 0;
         /* feature count = two block histograms (minus Air) + five statistics */
         int n_mapped = 1;
@@ -137,9 +241,13 @@ int opt_init(Opt *opt, const Settings *settings, uint64_t seed) {
         if (net_configure_map(opt->net, settings)) goto fail;
         if (net_append_trajectory(opt->net, &opt->parent, settings)) goto fail;
     }
-    opt->parent_fitness = current_fitness(opt, &opt->parent);
+    opt->parent_fitness = heuristic == HEURISTIC_MLP
+        ? current_fitness(opt, &opt->parent)
+        : heuristic_fitness(opt, &opt->parent);
     for (size_t i = 0; i < volume; ++i) opt->best.state[i] = TILE_AIR;
-    if (evaluator_run(&opt->evaluator, opt->best.state, &opt->best.value)) goto fail;
+    if (evaluate_sample(opt, &opt->best)) goto fail;
+    if (heuristic != HEURISTIC_MLP && update_best(opt, &opt->parent) < 0) goto fail;
+    if (heuristic == HEURISTIC_SA && calibrate_sa_temperature(opt)) goto fail;
     return 0;
 fail:
     opt_destroy(opt);
@@ -157,10 +265,142 @@ void opt_destroy(Opt *opt) {
     memset(opt, 0, sizeof(*opt));
 }
 
+const char *heuristic_name(Heuristic heuristic) {
+    switch (heuristic) {
+        case HEURISTIC_MLP: return "mlp";
+        case HEURISTIC_SA: return "sa";
+        case HEURISTIC_VNS: return "vns";
+        default: return "unknown";
+    }
+}
+
+static int opt_step_sa(Opt *opt) {
+    const Settings *s = opt->settings;
+    for (int i = 0; i < FISSION_N_CHILDREN; ++i) {
+        Sample *candidate = &opt->children[i];
+        if (sample_copy(candidate, &opt->parent, s)) return -1;
+        const size_t index = (size_t)pcg32_bounded(&opt->rng, (uint32_t)opt->allowed_count);
+        (void)mutate_coordinate(opt, candidate, opt->allowed_coords[index]);
+        if (evaluate_sample(opt, candidate)) return -1;
+
+        const int improved_best = update_best(opt, candidate);
+        if (improved_best < 0) return -1;
+        if (improved_best) opt->sa_stagnation = 0U;
+        else if (opt->sa_stagnation != UINT64_MAX) ++opt->sa_stagnation;
+
+        const double candidate_fitness = heuristic_fitness(opt, candidate);
+        const double delta = candidate_fitness - opt->parent_fitness;
+        bool accept = delta >= 0.0;
+        if (!accept && opt->sa_temperature > 0.0) {
+            const double probability = exp(delta / opt->sa_temperature);
+            accept = pcg32_unit(&opt->rng) < probability;
+        }
+        if (accept) {
+            swap_samples(&opt->parent, candidate);
+            opt->parent_fitness = candidate_fitness;
+        }
+
+        opt->sa_temperature *= 0.9999;
+        if (opt->sa_temperature < opt->sa_initial_temperature * 1e-8)
+            opt->sa_temperature = opt->sa_initial_temperature * 1e-8;
+        uint64_t reheating_interval = (uint64_t)opt->allowed_count * 8U;
+        if (reheating_interval < 4096U) reheating_interval = 4096U;
+        if (opt->sa_stagnation >= reheating_interval) {
+            const double reheated = opt->sa_initial_temperature * 0.25;
+            if (opt->sa_temperature < reheated) opt->sa_temperature = reheated;
+            opt->sa_stagnation = 0U;
+        }
+    }
+    if (opt->n_iteration < INT32_MAX) ++opt->n_iteration;
+    else opt->n_iteration = 0;
+    if (opt->n_converge < opt->max_converge) ++opt->n_converge;
+    else opt->n_converge = 0;
+    ++opt->total_steps;
+    return 0;
+}
+
+static int opt_step_vns_shake(Opt *opt) {
+    Sample *candidate = &opt->children[0];
+    if (sample_copy(candidate, &opt->parent, opt->settings)) return -1;
+
+    size_t count = (size_t)opt->vns_neighborhood;
+    if (count > opt->allowed_count) count = opt->allowed_count;
+    for (size_t i = 0; i < count; ++i) {
+        const size_t remaining = opt->allowed_count - i;
+        const size_t j = i + (size_t)pcg32_bounded(&opt->rng, (uint32_t)remaining);
+        const Coord tmp = opt->allowed_coords[i];
+        opt->allowed_coords[i] = opt->allowed_coords[j];
+        opt->allowed_coords[j] = tmp;
+        (void)mutate_coordinate(opt, candidate, opt->allowed_coords[i]);
+    }
+    if (evaluate_sample(opt, candidate)) return -1;
+    const int improved_best = update_best(opt, candidate);
+    if (improved_best < 0) return -1;
+
+    /* A VNS shake is deliberately accepted even when it worsens the score. */
+    swap_samples(&opt->parent, candidate);
+    opt->parent_fitness = heuristic_fitness(opt, &opt->parent);
+    opt->vns_shake_pending = false;
+    opt->n_converge = 0;
+    return 0;
+}
+
+static int opt_step_vns_descent(Opt *opt) {
+    const Settings *s = opt->settings;
+    int best_child = -1;
+    double best_fitness = opt->parent_fitness;
+
+    for (int i = 0; i < FISSION_N_CHILDREN; ++i) {
+        Sample *candidate = &opt->children[i];
+        if (sample_copy(candidate, &opt->parent, s)) return -1;
+        const size_t index = (size_t)pcg32_bounded(&opt->rng, (uint32_t)opt->allowed_count);
+        (void)mutate_coordinate(opt, candidate, opt->allowed_coords[index]);
+        if (evaluate_sample(opt, candidate)) return -1;
+        const int improved_best = update_best(opt, candidate);
+        if (improved_best < 0) return -1;
+
+        const double fitness = heuristic_fitness(opt, candidate);
+        if (fitness > best_fitness) {
+            best_fitness = fitness;
+            best_child = i;
+        }
+    }
+
+    if (best_child >= 0) {
+        swap_samples(&opt->parent, &opt->children[best_child]);
+        opt->parent_fitness = best_fitness;
+        opt->n_converge = 0;
+    } else {
+        if ((size_t)opt->vns_neighborhood >= opt->allowed_count) {
+            opt->vns_neighborhood = 1;
+            if (restart(opt)) return -1;
+            if (update_best(opt, &opt->parent) < 0) return -1;
+            opt->parent_fitness = heuristic_fitness(opt, &opt->parent);
+        } else {
+            const size_t doubled = (size_t)opt->vns_neighborhood * 2U;
+            opt->vns_neighborhood = (int)(doubled > opt->allowed_count ? opt->allowed_count : doubled);
+        }
+        opt->vns_shake_pending = true;
+        ++opt->n_converge;
+    }
+    return 0;
+}
+
+static int opt_step_vns(Opt *opt) {
+    const int status = opt->vns_shake_pending ? opt_step_vns_shake(opt) : opt_step_vns_descent(opt);
+    if (status) return status;
+    if (opt->n_iteration < INT32_MAX) ++opt->n_iteration;
+    else opt->n_iteration = 0;
+    ++opt->total_steps;
+    return 0;
+}
+
 int opt_step(Opt *opt, double *loss_out) {
     if (!opt || !opt->settings) return -1;
     const Settings *s = opt->settings;
     if (loss_out) *loss_out = NAN;
+    if (opt->heuristic == HEURISTIC_SA) return opt_step_sa(opt);
+    if (opt->heuristic == HEURISTIC_VNS) return opt_step_vns(opt);
 
     if (opt->n_stage == -2) {
         if (!opt->n_iteration) {
@@ -242,17 +482,8 @@ int opt_step(Opt *opt, double *loss_out) {
             opt->n_converge = 0;
             if (opt->n_stage == -1) opt->inference_failed = false;
         }
-        /* parent and selected child have separate allocated buffers; swap contents. */
-        int *state_tmp = opt->parent.state;
-        opt->parent.state = child->state;
-        child->state = state_tmp;
-        int limits_tmp[TILE_COUNT];
-        memcpy(limits_tmp, opt->parent.limit, sizeof(limits_tmp));
-        memcpy(opt->parent.limit, child->limit, sizeof(opt->parent.limit));
-        memcpy(child->limit, limits_tmp, sizeof(child->limit));
-        Evaluation value_tmp = opt->parent.value;
-        opt->parent.value = child->value;
-        child->value = value_tmp;
+        /* Parent and selected child have separate allocated buffers; swap contents. */
+        swap_samples(&opt->parent, child);
         if (opt->net && opt->n_stage != -1 && net_append_trajectory(opt->net, &opt->parent, s)) return -1;
     }
     ++opt->n_converge;

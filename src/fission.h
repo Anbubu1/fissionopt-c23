@@ -16,6 +16,12 @@ enum {
     TILE_COUNT = TILE_AIR
 };
 
+typedef enum {
+    HEURISTIC_MLP = 0,
+    HEURISTIC_SA = 1,
+    HEURISTIC_VNS = 2
+} Heuristic;
+
 enum {
     GOAL_POWER = 0,
     GOAL_BREEDER = 1,
@@ -101,6 +107,13 @@ typedef struct {
     size_t loss_pos;
     size_t loss_count;
     uint64_t total_steps;
+    uint64_t total_evaluations;
+    Heuristic heuristic;
+    double sa_temperature;
+    double sa_initial_temperature;
+    uint64_t sa_stagnation;
+    int vns_neighborhood;
+    bool vns_shake_pending;
 } Opt;
 
 void pcg32_seed(Pcg32 *rng, uint64_t seed, uint64_t sequence);
@@ -123,6 +136,8 @@ void sample_destroy(Sample *sample);
 int sample_copy(Sample *dst, const Sample *src, const Settings *settings);
 
 int opt_init(Opt *opt, const Settings *settings, uint64_t seed);
+int opt_init_heuristic(Opt *opt, const Settings *settings, uint64_t seed, Heuristic heuristic);
+const char *heuristic_name(Heuristic heuristic);
 void opt_destroy(Opt *opt);
 int opt_step(Opt *opt, double *loss_out);
 const char *tile_name(int tile);
@@ -143,6 +158,8 @@ int net_load(FILE *stream, Net **out, int n_features);
 
 /* INI and checkpoint interfaces. */
 int load_ini_file(const char *path, Settings *settings, char *error, size_t error_size);
+int settings_set_fuel_type(Settings *settings, const char *fuel_type, char *error, size_t error_size);
+void print_fuel_types(FILE *stream);
 void print_ini_template(FILE *stream);
 int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, char *error, size_t error_size);
 int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error, size_t error_size);

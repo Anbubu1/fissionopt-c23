@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/resource.h>
@@ -18,6 +19,10 @@ typedef struct {
     const char *ini_path;
     const char *continue_path;
     const char *state_path;
+    const char *fuel_type;
+    Heuristic heuristic;
+    bool heuristic_set;
+    bool fuel_type_set;
     bool state_explicit;
     bool timeout_set;
     bool oom_set;
@@ -49,15 +54,20 @@ static void print_help(FILE *stream) {
         "                            finite positive floating-point number.\n"
         "      --oom N              Stop when process RSS reaches N MiB at the next\n"
         "                            completed optimizer step; save state and emit the\n"
-        "                            best design. N is a finite positive float.\n\n"
+        "                            best design. N is a finite positive float.\n"
+        "      --heuristic NAME     Select mlp (default), sa (simulated annealing), or\n"
+        "                            vns (variable-neighbourhood search). The selection\n"
+        "                            is saved in checkpoints.\n"
+        "      --fuel-type NAME     Override fuel_base_power and fuel_base_heat using\n"
+        "                            a named fuel preset. Invalid names list all presets.\n\n"
         "Output:\n"
-        "  Progress and diagnostics are written to stderr. When the run stops, one\n"
-        "  layer-by-layer reactor preview and legend are written to stderr, while\n"
-        "  one JSON object describing the best design is written to stdout.\n"
+        "  Progress, diagnostics, the best layer-by-layer reactor preview, and the\n"
+        "  final metrics summary are written to stderr.\n"
         "  SIGINT and SIGTERM request a safe-boundary checkpoint and final output.\n\n"
         "Examples:\n"
         "  fissionopt --ini reactor.ini --timeout 3600\n"
         "  fissionopt --ini reactor.ini --oom 1024 --state run.state\n"
+        "  fissionopt --ini reactor.ini --heuristic sa --fuel-type e2e-lecm-247-oxide\n"
         "  fissionopt --continue run.state --timeout 600\n"
         "  fissionopt --ini-template > reactor.ini\n",
         stream);
@@ -71,13 +81,17 @@ static bool print_option_help(FILE *stream, const char *option) {
     } else if (!strcmp(option, "--ini-template") || !strcmp(option, "ini-template")) {
         (void)fputs("--ini-template\nPrint a complete, commented example INI configuration to stdout and exit.\n", stream);
     } else if (!strcmp(option, "--continue") || !strcmp(option, "continue")) {
-        (void)fputs("--continue PATH\nRestore the optimizer, RNG, network weights and optimizer state, replay pool, and configuration from PATH.\n", stream);
+        (void)fputs("--continue PATH\nRestore the optimizer, RNG, selected heuristic, configuration, and any heuristic-specific state from PATH.\n", stream);
     } else if (!strcmp(option, "--state") || !strcmp(option, "state")) {
         (void)fputs("--state PATH\nChoose the checkpoint output path. Defaults to fissionopt.state, or to the --continue input path when resuming.\n", stream);
     } else if (!strcmp(option, "--timeout") || !strcmp(option, "timeout")) {
         (void)fputs("--timeout N\nStop after N seconds when the current optimizer step has completed. N must be finite and greater than zero.\n", stream);
     } else if (!strcmp(option, "--oom") || !strcmp(option, "oom")) {
         (void)fputs("--oom N\nStop when resident set size reaches N MiB, checked after each completed optimizer step. N must be finite and greater than zero.\n", stream);
+    } else if (!strcmp(option, "--heuristic") || !strcmp(option, "heuristic")) {
+        (void)fputs("--heuristic NAME\nSelect mlp, sa (simulated annealing), or vns (variable-neighbourhood search). Defaults to mlp for new runs; a checkpoint restores its saved heuristic.\n", stream);
+    } else if (!strcmp(option, "--fuel-type") || !strcmp(option, "fuel-type")) {
+        (void)fputs("--fuel-type NAME\nOverride fuel_base_power and fuel_base_heat from the INI configuration with a named fuel preset. Use a listed normalized key such as e2e-lecm-247-oxide.\n", stream);
     } else {
         (void)fprintf(stderr, "error: unknown help option '%s'\nUse --help to list valid options.\n", option);
         return false;
@@ -91,6 +105,14 @@ static bool parse_positive_float(const char *arg, double *out) {
     const double value = strtod(arg, &end);
     if (errno || end == arg || *end != '\0' || !isfinite(value) || value <= 0.0) return false;
     *out = value;
+    return true;
+}
+
+static bool parse_heuristic(const char *value, Heuristic *out) {
+    if (!strcasecmp(value, "mlp")) *out = HEURISTIC_MLP;
+    else if (!strcasecmp(value, "sa")) *out = HEURISTIC_SA;
+    else if (!strcasecmp(value, "vns")) *out = HEURISTIC_VNS;
+    else return false;
     return true;
 }
 
@@ -111,9 +133,11 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
             continue;
         }
         if (!strcmp(arg, "--ini") || !strcmp(arg, "--continue") || !strcmp(arg, "--state") ||
-            !strcmp(arg, "--timeout") || !strcmp(arg, "--oom")) {
+            !strcmp(arg, "--timeout") || !strcmp(arg, "--oom") ||
+            !strcmp(arg, "--heuristic") || !strcmp(arg, "--fuel-type")) {
             if (i + 1 >= argc) {
                 (void)fprintf(stderr, "error: %s requires a parameter\n", arg);
+                if (!strcmp(arg, "--fuel-type")) print_fuel_types(stderr);
                 return -1;
             }
             const char *value = argv[++i];
@@ -132,6 +156,20 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
                 if (options->state_explicit) { (void)fputs("error: --state specified more than once\n", stderr); return -1; }
                 options->state_path = value;
                 options->state_explicit = true;
+            } else if (!strcmp(arg, "--heuristic")) {
+                if (options->heuristic_set || !parse_heuristic(value, &options->heuristic)) {
+                    (void)fprintf(stderr, "error: --heuristic expects mlp, sa, or vns (and may only be specified once); valid heuristics: mlp, sa, vns\n");
+                    return -1;
+                }
+                options->heuristic_set = true;
+            } else if (!strcmp(arg, "--fuel-type")) {
+                if (options->fuel_type_set || !value[0] || value[0] == '-') {
+                    (void)fputs("error: --fuel-type expects one non-empty preset name and may only be specified once\n", stderr);
+                    print_fuel_types(stderr);
+                    return -1;
+                }
+                options->fuel_type = value;
+                options->fuel_type_set = true;
             } else if (!strcmp(arg, "--timeout")) {
                 if (options->timeout_set || !parse_positive_float(value, &options->timeout_seconds)) {
                     (void)fprintf(stderr, "error: --timeout expects one finite, positive float (seconds)\n");
@@ -151,7 +189,8 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
         return -1;
     }
     if (options->ini_template) {
-        if (options->ini_path || options->continue_path || options->state_explicit || options->timeout_set || options->oom_set) {
+        if (options->ini_path || options->continue_path || options->state_explicit || options->timeout_set ||
+            options->oom_set || options->heuristic_set || options->fuel_type_set) {
             (void)fputs("error: --ini-template cannot be combined with other options\n", stderr);
             return -1;
         }
@@ -159,6 +198,10 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
     }
     if ((options->ini_path != NULL) == (options->continue_path != NULL)) {
         (void)fputs("error: specify exactly one of --ini PATH or --continue PATH\n", stderr);
+        return -1;
+    }
+    if (options->fuel_type_set && !options->ini_path) {
+        (void)fputs("error: --fuel-type can only override a selected INI configuration, not a checkpoint\n", stderr);
         return -1;
     }
     if (!options->state_explicit) {
@@ -280,13 +323,25 @@ int main(int argc, char **argv) {
             (void)fprintf(stderr, "error: %s\n", error);
             return 1;
         }
+        if (cli.heuristic_set && cli.heuristic != opt.heuristic) {
+            (void)fprintf(stderr, "error: checkpoint uses heuristic '%s'; resume it without --heuristic or select the same heuristic\n",
+                heuristic_name(opt.heuristic));
+            opt_destroy(&opt);
+            return 2;
+        }
     } else {
         if (load_ini_file(cli.ini_path, &settings, error, sizeof(error))) {
             (void)fprintf(stderr, "error: %s\n", error);
             return 2;
         }
-        if (opt_init(&opt, &settings, DEFAULT_SEED)) {
-            (void)fputs("error: failed to initialize optimizer or neural network\n", stderr);
+        if (cli.fuel_type_set && settings_set_fuel_type(&settings, cli.fuel_type, error, sizeof(error))) {
+            (void)fprintf(stderr, "error: %s\n", error);
+            print_fuel_types(stderr);
+            return 2;
+        }
+        const Heuristic heuristic = cli.heuristic_set ? cli.heuristic : HEURISTIC_MLP;
+        if (opt_init_heuristic(&opt, &settings, DEFAULT_SEED, heuristic)) {
+            (void)fputs("error: failed to initialize optimizer or selected heuristic\n", stderr);
             return 1;
         }
     }
@@ -298,9 +353,10 @@ int main(int argc, char **argv) {
     int exit_status = 0;
     double last_loss = NAN;
 
-    (void)fprintf(stderr, "fissionopt: %s, %dx%dx%d, neural-net=%s, checkpoint=%s\n",
-        cli.continue_path ? "resumed" : "started", settings.size_x, settings.size_y, settings.size_z,
-        settings.use_neural_net ? "enabled" : "disabled", cli.state_path);
+    (void)fprintf(stderr, "fissionopt: %s, heuristic=%s, %dx%dx%d, neural-net=%s, fuel=[%.10g, %.10g], checkpoint=%s\n",
+        cli.continue_path ? "resumed" : "started", heuristic_name(opt.heuristic),
+        settings.size_x, settings.size_y, settings.size_z,
+        opt.net ? "enabled" : "disabled", settings.fuel_base_power, settings.fuel_base_heat, cli.state_path);
 
     if (stop_signal == SIGINT) stop_reason = "SIGINT";
     else if (stop_signal == SIGTERM) stop_reason = "SIGTERM";
@@ -324,19 +380,22 @@ int main(int argc, char **argv) {
 
         if (now - last_report >= 5.0 || opt.total_steps - last_report_steps >= 100000U) {
             if (isfinite(last_loss))
-                (void)fprintf(stderr, "progress: step=%" PRIu64 " episode=%d stage=%d iteration=%d rss=%.1f MiB loss=%.9g\n",
-                    opt.total_steps, opt.n_episode, opt.n_stage, opt.n_iteration, rss_mib, last_loss);
+                (void)fprintf(stderr, "progress: heuristic=%s step=%" PRIu64 " evaluations=%" PRIu64 " episode=%d stage=%d iteration=%d rss=%.1f MiB loss=%.9g\n",
+                    heuristic_name(opt.heuristic), opt.total_steps, opt.total_evaluations,
+                    opt.n_episode, opt.n_stage, opt.n_iteration, rss_mib, last_loss);
             else
-                (void)fprintf(stderr, "progress: step=%" PRIu64 " episode=%d stage=%d iteration=%d rss=%.1f MiB\n",
-                    opt.total_steps, opt.n_episode, opt.n_stage, opt.n_iteration, rss_mib);
+                (void)fprintf(stderr, "progress: heuristic=%s step=%" PRIu64 " evaluations=%" PRIu64 " episode=%d stage=%d iteration=%d rss=%.1f MiB\n",
+                    heuristic_name(opt.heuristic), opt.total_steps, opt.total_evaluations,
+                    opt.n_episode, opt.n_stage, opt.n_iteration, rss_mib);
 
             last_report = now;
             last_report_steps = opt.total_steps;
         }
     }
 
-    (void)fprintf(stderr, "\nfissionopt: stopping (%s), step=%" PRIu64 ", rss=%.1f MiB\n",
-        stop_reason ? stop_reason : "requested", opt.total_steps, current_rss_mib());
+    (void)fprintf(stderr, "\nfissionopt: stopping (%s), heuristic=%s, step=%" PRIu64 ", evaluations=%" PRIu64 ", rss=%.1f MiB\n",
+        stop_reason ? stop_reason : "requested", heuristic_name(opt.heuristic),
+        opt.total_steps, opt.total_evaluations, current_rss_mib());
 
     if (checkpoint_save(cli.state_path, &opt, &settings, error, sizeof(error))) {
         (void)fprintf(stderr, "error: checkpoint failed: %s\n", error);
@@ -350,9 +409,11 @@ int main(int argc, char **argv) {
     }
 
     const Evaluation *eval = &opt.best.value;
-    (void)fprintf(stderr, "\nalgorithm: pre-overhaul\nsteps: %"PRIu64"\nepisode: %d\nstage: %d\niteration: %d\ndimensions: [%d, %d, %d]\nmetrics:\n - power: %.10g\n - heat: %.10g\n - cooling: %.10g\n - net_heat: %.10g\n - duty_cycle: %.10g%%\n - average_power: %.10g\n - average_breeding: %.10g\n - efficiency: %.10g%%\n",
-            opt.total_steps, opt.n_episode, opt.n_stage, opt.n_iteration,
-            settings.size_x, settings.size_y, settings.size_z, eval->power, eval->heat, eval->cooling,
+    (void)fprintf(stderr, "\nalgorithm: pre-overhaul\nheuristic: %s\nsteps: %"PRIu64"\nevaluations: %"PRIu64"\nepisode: %d\nstage: %d\niteration: %d\ndimensions: [%d, %d, %d]\nfuel: [%.10g, %.10g]\nmetrics:\n - power: %.10g\n - heat: %.10g\n - cooling: %.10g\n - net_heat: %.10g\n - duty_cycle: %.10g%%\n - average_power: %.10g\n - average_breeding: %.10g\n - efficiency: %.10g%%\n",
+            heuristic_name(opt.heuristic), opt.total_steps, opt.total_evaluations,
+            opt.n_episode, opt.n_stage, opt.n_iteration,
+            settings.size_x, settings.size_y, settings.size_z,
+            settings.fuel_base_power, settings.fuel_base_heat, eval->power, eval->heat, eval->cooling,
             eval->net_heat, eval->duty_cycle * 100, eval->avg_power, eval->avg_breed, eval->efficiency * 100.0);
 
     opt_destroy(&opt);

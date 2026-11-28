@@ -8,7 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define CHECKPOINT_VERSION 4U
+#define CHECKPOINT_VERSION 5U
 
 static const unsigned char checkpoint_magic[8] = {'F','I','S','S','I','O','N','\0'};
 
@@ -28,6 +28,13 @@ typedef struct {
     double parent_fitness;
     uint8_t inference_failed;
     uint8_t best_changed;
+    uint8_t heuristic;
+    uint8_t vns_shake_pending;
+    int32_t vns_neighborhood;
+    double sa_temperature;
+    double sa_initial_temperature;
+    uint64_t sa_stagnation;
+    uint64_t total_evaluations;
     uint64_t rng_state;
     uint64_t rng_inc;
     uint64_t total_steps;
@@ -86,6 +93,13 @@ int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, 
     meta.parent_fitness = opt->parent_fitness;
     meta.inference_failed = (uint8_t)opt->inference_failed;
     meta.best_changed = (uint8_t)opt->best_changed;
+    meta.heuristic = (uint8_t)opt->heuristic;
+    meta.vns_shake_pending = (uint8_t)opt->vns_shake_pending;
+    meta.vns_neighborhood = opt->vns_neighborhood;
+    meta.sa_temperature = opt->sa_temperature;
+    meta.sa_initial_temperature = opt->sa_initial_temperature;
+    meta.sa_stagnation = opt->sa_stagnation;
+    meta.total_evaluations = opt->total_evaluations;
     meta.rng_state = opt->rng.state;
     meta.rng_inc = opt->rng.inc;
     meta.total_steps = opt->total_steps;
@@ -187,10 +201,18 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         if (error && error_size) (void)snprintf(error, error_size, "checkpoint contains invalid settings: %s", validation);
         goto done;
     }
-    if (has_net > 1U || (bool)has_net != stored_settings.use_neural_net ||
+    if (has_net > 1U || meta.heuristic > (uint8_t)HEURISTIC_VNS ||
+        (bool)has_net != ((Heuristic)meta.heuristic == HEURISTIC_MLP && stored_settings.use_neural_net) ||
+        meta.vns_shake_pending > 1U || meta.vns_neighborhood < 1 ||
+        !isfinite(meta.sa_temperature) || meta.sa_temperature < 0.0 ||
+        !isfinite(meta.sa_initial_temperature) || meta.sa_initial_temperature < 0.0 ||
+        ((Heuristic)meta.heuristic == HEURISTIC_SA &&
+            (meta.sa_temperature <= 0.0 || meta.sa_initial_temperature <= 0.0)) ||
         meta.loss_pos >= FISSION_LOSS_HISTORY || meta.loss_count > FISSION_LOSS_HISTORY ||
         (meta.rng_inc & 1U) == 0U || meta.n_episode < 0 || meta.n_stage < -2 || meta.n_stage > 32 ||
-        meta.n_iteration < 0 || meta.n_iteration > (int)(FISSION_N_POOL * FISSION_N_EPOCH / FISSION_N_MINIBATCH + 1U) ||
+        meta.n_iteration < 0 ||
+        ((Heuristic)meta.heuristic == HEURISTIC_MLP &&
+            meta.n_iteration > (int)(FISSION_N_POOL * FISSION_N_EPOCH / FISSION_N_MINIBATCH + 1U)) ||
         meta.n_converge < 0 || meta.max_converge <= 0 || meta.n_converge > meta.max_converge ||
         meta.inference_failed > 1U || meta.best_changed > 1U ||
         !isfinite(meta.infeasibility_penalty) || meta.infeasibility_penalty < 0.0 ||
@@ -205,11 +227,12 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         }
     }
     *settings = stored_settings;
-    if (opt_init(opt, settings, UINT64_C(5489))) {
+    if (opt_init_heuristic(opt, settings, UINT64_C(5489), (Heuristic)meta.heuristic)) {
         if (error && error_size) (void)snprintf(error, error_size, "cannot allocate optimizer while loading checkpoint '%s'", path);
         goto done;
     }
-    if (meta.max_converge != opt->max_converge) {
+    if (meta.max_converge != opt->max_converge ||
+        (size_t)meta.vns_neighborhood > opt->allowed_count) {
         if (error && error_size) (void)snprintf(error, error_size, "checkpoint optimizer dimensions or convergence settings are inconsistent");
         opt_destroy(opt);
         goto done;
@@ -328,6 +351,12 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
     opt->parent_fitness = meta.parent_fitness;
     opt->inference_failed = meta.inference_failed != 0U;
     opt->best_changed = meta.best_changed != 0U;
+    opt->vns_shake_pending = meta.vns_shake_pending != 0U;
+    opt->vns_neighborhood = meta.vns_neighborhood;
+    opt->sa_temperature = meta.sa_temperature;
+    opt->sa_initial_temperature = meta.sa_initial_temperature;
+    opt->sa_stagnation = meta.sa_stagnation;
+    opt->total_evaluations = meta.total_evaluations;
     opt->rng.state = meta.rng_state;
     opt->rng.inc = meta.rng_inc;
     opt->total_steps = meta.total_steps;

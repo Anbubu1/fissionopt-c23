@@ -20,7 +20,7 @@ fissionopt --help
 fissionopt --help --timeout
 ```
 
-The optimizer runs until interrupted or until a configured stop condition is reached. Progress, diagnostics, and a readable layer-by-layer preview of the best reactor (including its two-character block-code legend) go to stderr. At a stop boundary, FissionOpt writes a checkpoint and emits the best design as JSON on stdout, so stdout remains suitable for piping to JSON tools. The preview prints one `x` slice at a time, with `y` as rows and `z` as columns; the outer casing is not included because the optimizer stores the interior layout. SIGINT and SIGTERM only set a signal flag; the checkpoint is written by the main loop after the current optimizer step has completed.
+The optimizer runs until interrupted or until a configured stop condition is reached. Progress, diagnostics, a readable layer-by-layer preview of the best reactor (including its two-character block-code legend), and the final metrics summary go to stderr. At a stop boundary, FissionOpt writes a checkpoint. The preview prints one `x` slice at a time, with `y` as rows and `z` as columns; the outer casing is not included because the optimizer stores the interior layout. SIGINT and SIGTERM only set a signal flag; the checkpoint is written by the main loop after the current optimizer step has completed.
 
 The checkpoint contains the configuration, current and best samples, optimizer counters and penalties, the PRNG state and shuffled coordinate permutation, and (when enabled) the neural network's coefficients, Adam accumulators, trajectory ring, replay features, and target values. The binary format is versioned but is intended to be resumed by a compatible build of FissionOpt on the same architecture and ABI.
 
@@ -49,5 +49,29 @@ The objective is `power`, `breeder`, or `efficiency`. Boolean values accept `tru
 | `--state PATH` | Checkpoint output path. Defaults to `fissionopt.state`, or the `--continue` path when resuming. |
 | `--timeout N` | Stop after N seconds at the next completed optimizer step. |
 | `--oom N` | Stop when RSS reaches N MiB at the next completed optimizer step. |
+| `--heuristic NAME` | Select `mlp` (default), `sa`, or `vns`. |
+| `--fuel-type NAME` | Override INI fuel power/heat using a named preset. |
 
 Only one of `--ini` and `--continue` may be specified. A checkpoint is written when timeout, OOM, SIGINT, SIGTERM, or an optimizer error stops the run.
+
+## Heuristics
+
+`--heuristic` selects the search strategy for a new run:
+
+- `mlp` (default): the existing MLP-guided optimizer. Neural-network guidance is controlled by `use_neural_net` in the INI file.
+- `sa`: simulated annealing, with a temperature initialized from sampled score losses and periodic reheating after stagnation.
+- `vns`: variable-neighbourhood search, using greedy single-coordinate descent and progressively larger symmetry-aware perturbations.
+
+Both heuristic strategies use the same evaluator, objective, symmetry rules, tile limits, and feasibility constraints as the MLP optimizer. Progress and final summaries report complete reactor evaluations as well as optimizer steps; use evaluation counts when comparing strategies because an MLP step can include neural-network training without evaluating another reactor.
+
+The selected heuristic and its search state are stored in checkpoints. A resumed run restores its saved heuristic; supplying `--heuristic` with `--continue` is allowed only when it matches the checkpoint.
+
+## Fuel presets
+
+`--fuel-type NAME` overrides `fuel_base_power` and `fuel_base_heat` after loading the selected INI file. Preset names are lowercase; `Def` is removed, the mod prefix is separated with a hyphen, atomic numbers are prefixed with a hyphen, and terminal `O` is written as `-oxide`. For example, `E2ELECm247O` becomes `e2e-lecm-247-oxide`. An unknown name prints the complete list of valid preset names and their power/heat values. Fuel presets can be used with `--ini`, not `--continue`.
+
+## Benchmark
+
+Run `make benchmark` to execute MLP, SA, and VNS sequentially with the same settings from `benchmark.ini`. That configuration mirrors the INI template, except `goal = efficiency`. Each run uses `--timeout 600 --oom 1024`, starts from a fresh initialization, and writes its own checkpoint and combined output log under `benchmark-results/`.
+
+The benchmark target only runs on the machine invoking Make; it is not part of the build and is not run by `make all`.

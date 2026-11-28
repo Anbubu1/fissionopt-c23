@@ -2,4 +2,5 @@
 /fissionopt
 /fissionopt.state
 /fissionopt.state.tmp.*
-/temp/
+/benchmark-results/
+code.tar.xz
