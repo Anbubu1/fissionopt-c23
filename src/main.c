@@ -225,8 +225,8 @@ static int emit_best_preview(const Opt *opt, const Settings *s) {
     }
 
     if (fprintf(stderr,
-            "Best reactor layout — interior %d × %d × %d\n"
-            "Each section is one x-layer; rows run along y and columns along z.\n"
+            "Interior size: [%d, %d, %d]\n"
+            "Each section is one y-layer; rows run along x and columns along z.\n"
             "The outer casing is not shown; only interior blocks are optimized.\n\n",
             s->size_x, s->size_y, s->size_z) < 0) return -1;
 
