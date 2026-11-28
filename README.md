@@ -12,12 +12,12 @@ The neural network is built into FissionOpt (a 3-layer MLP trained with analytic
 ## Usage
 
 ```sh
-./fissionopt --ini reactor.ini --timeout 3600
-./fissionopt --ini reactor.ini --oom 1024 --state run.state
-./fissionopt --continue run.state --timeout 600
-./fissionopt --ini-template > reactor.ini
-./fissionopt --help
-./fissionopt --help --timeout
+fissionopt --ini reactor.ini --timeout 3600
+fissionopt --ini reactor.ini --oom 1024 --state run.state
+fissionopt --continue run.state --timeout 600
+fissionopt --ini-template > reactor.ini
+fissionopt --help
+fissionopt --help --timeout
 ```
 
 The optimizer runs until interrupted or until a configured stop condition is reached. Progress, diagnostics, and a readable layer-by-layer preview of the best reactor (including its two-character block-code legend) go to stderr. At a stop boundary, FissionOpt writes a checkpoint and emits the best design as JSON on stdout, so stdout remains suitable for piping to JSON tools. The preview prints one `x` slice at a time, with `y` as rows and `z` as columns; the outer casing is not included because the optimizer stores the interior layout. SIGINT and SIGTERM only set a signal flag; the checkpoint is written by the main loop after the current optimizer step has completed.
