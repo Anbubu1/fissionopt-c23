@@ -1,0 +1,334 @@
+#include "fission.h"
+
+#include <errno.h>
+#include <math.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define CHECKPOINT_VERSION 3U
+
+static const unsigned char checkpoint_magic[8] = {'F','I','S','S','I','O','N','\0'};
+
+typedef struct {
+    double power_mult, heat_mult, cooling;
+    int32_t breed;
+    double heat, net_heat, duty_cycle, avg_mult, power, avg_power, avg_breed, efficiency;
+} CheckpointEvaluation;
+
+typedef struct {
+    int32_t n_episode;
+    int32_t n_stage;
+    int32_t n_iteration;
+    int32_t n_converge;
+    int32_t max_converge;
+    double infeasibility_penalty;
+    double parent_fitness;
+    uint8_t inference_failed;
+    uint8_t best_changed;
+    uint64_t rng_state;
+    uint64_t rng_inc;
+    uint64_t total_steps;
+    uint64_t loss_pos;
+    uint64_t loss_count;
+    double loss_history[FISSION_LOSS_HISTORY];
+} CheckpointMeta;
+
+static int write_exact(FILE *f, const void *p, size_t bytes) {
+    return fwrite(p, 1U, bytes, f) == bytes ? 0 : -1;
+}
+
+static int read_exact(FILE *f, void *p, size_t bytes) {
+    return fread(p, 1U, bytes, f) == bytes ? 0 : -1;
+}
+
+int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, char *error, size_t error_size) {
+    if (!path || !path[0] || !opt || !settings || !opt->allowed_coords || opt->settings != settings) {
+        if (error && error_size) (void)snprintf(error, error_size, "invalid checkpoint arguments");
+        return -1;
+    }
+    const size_t volume = (size_t)settings->size_x * (size_t)settings->size_y * (size_t)settings->size_z;
+    if (volume > SIZE_MAX / sizeof(int)) {
+        if (error && error_size) (void)snprintf(error, error_size, "state volume is too large to checkpoint");
+        return -1;
+    }
+    const size_t path_len = strlen(path);
+    if (path_len > SIZE_MAX - 48U) {
+        if (error && error_size) (void)snprintf(error, error_size, "checkpoint path is too long");
+        return -1;
+    }
+    char *temporary = malloc(path_len + 48U);
+    if (!temporary) {
+        if (error && error_size) (void)snprintf(error, error_size, "out of memory preparing checkpoint path");
+        return -1;
+    }
+    (void)snprintf(temporary, path_len + 48U, "%s.tmp.%ld", path, (long)getpid());
+    FILE *f = fopen(temporary, "wb");
+    if (!f) {
+        if (error && error_size) (void)snprintf(error, error_size, "cannot create checkpoint '%s': %s", temporary, strerror(errno));
+        free(temporary);
+        return -1;
+    }
+
+    const uint32_t version = CHECKPOINT_VERSION;
+    const uint8_t has_net = opt->net != NULL;
+    const uint64_t allowed_count = (uint64_t)opt->allowed_count;
+    CheckpointMeta meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.n_episode = opt->n_episode;
+    meta.n_stage = opt->n_stage;
+    meta.n_iteration = opt->n_iteration;
+    meta.n_converge = opt->n_converge;
+    meta.max_converge = opt->max_converge;
+    meta.infeasibility_penalty = opt->infeasibility_penalty;
+    meta.parent_fitness = opt->parent_fitness;
+    meta.inference_failed = (uint8_t)opt->inference_failed;
+    meta.best_changed = (uint8_t)opt->best_changed;
+    meta.rng_state = opt->rng.state;
+    meta.rng_inc = opt->rng.inc;
+    meta.total_steps = opt->total_steps;
+    meta.loss_pos = (uint64_t)opt->loss_pos;
+    meta.loss_count = (uint64_t)opt->loss_count;
+    memcpy(meta.loss_history, opt->loss_history, sizeof(meta.loss_history));
+    const Evaluation *best_value = &opt->best.value;
+    CheckpointEvaluation best_metrics;
+    memset(&best_metrics, 0, sizeof(best_metrics));
+    best_metrics.power_mult = best_value->power_mult;
+    best_metrics.heat_mult = best_value->heat_mult;
+    best_metrics.cooling = best_value->cooling;
+    best_metrics.breed = best_value->breed;
+    best_metrics.heat = best_value->heat;
+    best_metrics.net_heat = best_value->net_heat;
+    best_metrics.duty_cycle = best_value->duty_cycle;
+    best_metrics.avg_mult = best_value->avg_mult;
+    best_metrics.power = best_value->power;
+    best_metrics.avg_power = best_value->avg_power;
+    best_metrics.avg_breed = best_value->avg_breed;
+    best_metrics.efficiency = best_value->efficiency;
+
+    int status = 0;
+    if (write_exact(f, checkpoint_magic, sizeof(checkpoint_magic)) ||
+        write_exact(f, &version, sizeof(version)) ||
+        write_exact(f, settings, sizeof(*settings)) ||
+        write_exact(f, &meta, sizeof(meta)) ||
+        write_exact(f, &has_net, sizeof(has_net)) ||
+        write_exact(f, &allowed_count, sizeof(allowed_count)) ||
+        write_exact(f, opt->allowed_coords, opt->allowed_count * sizeof(*opt->allowed_coords)) ||
+        write_exact(f, opt->parent.limit, sizeof(opt->parent.limit)) ||
+        write_exact(f, opt->parent.state, volume * sizeof(*opt->parent.state)) ||
+        write_exact(f, opt->best.limit, sizeof(opt->best.limit)) ||
+        write_exact(f, opt->best.state, volume * sizeof(*opt->best.state)) ||
+        write_exact(f, &best_metrics, sizeof(best_metrics))) status = -1;
+    if (!status && has_net && dib_network_save(f, opt->net)) status = -1;
+    if (!status && fflush(f)) status = -1;
+    if (!status && fsync(fileno(f))) status = -1;
+    if (fclose(f)) status = -1;
+    if (!status && rename(temporary, path)) status = -1;
+    if (status) {
+        const int saved_errno = errno;
+        (void)unlink(temporary);
+        if (error && error_size) (void)snprintf(error, error_size, "failed to write checkpoint '%s': %s", path, strerror(saved_errno));
+    } else if (error && error_size) error[0] = '\0';
+    free(temporary);
+    return status;
+}
+
+
+static bool sample_limits_match(const Sample *sample, const Settings *settings, size_t volume) {
+    int64_t expected[TILE_COUNT];
+    for (int tile = 0; tile < TILE_COUNT; ++tile) expected[tile] = settings->limit[tile];
+    for (size_t i = 0; i < volume; ++i) {
+        const int tile = sample->state[i];
+        if (tile < 0 || tile >= TILE_COUNT) return false;
+        --expected[tile];
+    }
+    for (int tile = 0; tile < TILE_COUNT; ++tile) {
+        if (expected[tile] < INT32_MIN || expected[tile] > INT32_MAX ||
+            sample->limit[tile] != (int)expected[tile]) return false;
+    }
+    return true;
+}
+
+int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error, size_t error_size) {
+    if (!path || !opt || !settings) return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        if (error && error_size) (void)snprintf(error, error_size, "cannot open checkpoint '%s': %s", path, strerror(errno));
+        return -1;
+    }
+    unsigned char magic[sizeof(checkpoint_magic)];
+    uint32_t version = 0U;
+    Settings stored_settings;
+    CheckpointMeta meta;
+    CheckpointEvaluation best_metrics;
+    uint8_t has_net = 0U;
+    uint64_t allowed_count = 0U;
+    int status = -1;
+    if (read_exact(f, magic, sizeof(magic)) || memcmp(magic, checkpoint_magic, sizeof(magic)) ||
+        read_exact(f, &version, sizeof(version)) || version != CHECKPOINT_VERSION ||
+        read_exact(f, &stored_settings, sizeof(stored_settings)) ||
+        read_exact(f, &meta, sizeof(meta)) || read_exact(f, &has_net, sizeof(has_net)) ||
+        read_exact(f, &allowed_count, sizeof(allowed_count))) {
+        if (error && error_size) (void)snprintf(error, error_size, "'%s' is not a supported FissionOpt checkpoint", path);
+        goto done;
+    }
+    char validation[256];
+    if (settings_validate(&stored_settings, validation, sizeof(validation))) {
+        if (error && error_size) (void)snprintf(error, error_size, "checkpoint contains invalid settings: %s", validation);
+        goto done;
+    }
+    if (has_net > 1U || (bool)has_net != stored_settings.use_neural_net ||
+        meta.loss_pos >= FISSION_LOSS_HISTORY || meta.loss_count > FISSION_LOSS_HISTORY ||
+        (meta.rng_inc & 1U) == 0U || meta.n_episode < 0 || meta.n_stage < -2 || meta.n_stage > 32 ||
+        meta.n_iteration < 0 || meta.n_iteration > (int)(FISSION_N_POOL * FISSION_N_EPOCH / FISSION_N_MINIBATCH + 1U) ||
+        meta.n_converge < 0 || meta.max_converge <= 0 || meta.n_converge > meta.max_converge ||
+        meta.inference_failed > 1U || meta.best_changed > 1U ||
+        !isfinite(meta.infeasibility_penalty) || meta.infeasibility_penalty < 0.0 ||
+        !isfinite(meta.parent_fitness)) {
+        if (error && error_size) (void)snprintf(error, error_size, "checkpoint metadata is inconsistent or invalid");
+        goto done;
+    }
+    for (size_t i = 0; i < FISSION_LOSS_HISTORY; ++i) {
+        if (!isfinite(meta.loss_history[i])) {
+            if (error && error_size) (void)snprintf(error, error_size, "checkpoint loss history is invalid");
+            goto done;
+        }
+    }
+    *settings = stored_settings;
+    if (opt_init(opt, settings, UINT64_C(5489))) {
+        if (error && error_size) (void)snprintf(error, error_size, "cannot allocate optimizer while loading checkpoint '%s'", path);
+        goto done;
+    }
+    if (meta.max_converge != opt->max_converge) {
+        if (error && error_size) (void)snprintf(error, error_size, "checkpoint optimizer dimensions or convergence settings are inconsistent");
+        opt_destroy(opt);
+        goto done;
+    }
+    if (allowed_count != (uint64_t)opt->allowed_count ||
+        opt->allowed_count > SIZE_MAX / sizeof(*opt->allowed_coords) ||
+        read_exact(f, opt->allowed_coords, opt->allowed_count * sizeof(*opt->allowed_coords))) {
+        if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' has an invalid coordinate permutation", path);
+        opt_destroy(opt);
+        goto done;
+    }
+    const Settings *s = settings;
+    const int mx = s->sym_x ? s->size_x / 2 : 0;
+    const int my = s->sym_y ? s->size_y / 2 : 0;
+    const int mz = s->sym_z ? s->size_z / 2 : 0;
+    const size_t ny = (size_t)(s->size_y - my);
+    const size_t nz = (size_t)(s->size_z - mz);
+    uint8_t *seen = calloc(opt->allowed_count, sizeof(*seen));
+    if (!seen) {
+        if (error && error_size) (void)snprintf(error, error_size, "cannot validate checkpoint coordinates");
+        opt_destroy(opt);
+        goto done;
+    }
+    bool coordinates_valid = true;
+    for (size_t i = 0; i < opt->allowed_count; ++i) {
+        const Coord c = opt->allowed_coords[i];
+        if (c.x < mx || c.x >= s->size_x || c.y < my || c.y >= s->size_y || c.z < mz || c.z >= s->size_z) {
+            coordinates_valid = false;
+            break;
+        }
+        const size_t index = ((size_t)(c.x - mx) * ny + (size_t)(c.y - my)) * nz + (size_t)(c.z - mz);
+        if (index >= opt->allowed_count || seen[index]) {
+            coordinates_valid = false;
+            break;
+        }
+        seen[index] = 1U;
+    }
+    free(seen);
+    if (!coordinates_valid) {
+        if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' contains invalid optimizer coordinates", path);
+        opt_destroy(opt);
+        goto done;
+    }
+    const size_t volume = (size_t)settings->size_x * (size_t)settings->size_y * (size_t)settings->size_z;
+    if (read_exact(f, opt->parent.limit, sizeof(opt->parent.limit)) ||
+        read_exact(f, opt->parent.state, volume * sizeof(*opt->parent.state)) ||
+        read_exact(f, opt->best.limit, sizeof(opt->best.limit)) ||
+        read_exact(f, opt->best.state, volume * sizeof(*opt->best.state)) ||
+        read_exact(f, &best_metrics, sizeof(best_metrics))) {
+        if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' is truncated", path);
+        opt_destroy(opt);
+        goto done;
+    }
+    for (size_t i = 0; i < volume; ++i) {
+        if (opt->parent.state[i] < 0 || opt->parent.state[i] > TILE_AIR ||
+            opt->best.state[i] < 0 || opt->best.state[i] > TILE_AIR) {
+            if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' contains an invalid tile ID", path);
+            opt_destroy(opt);
+            goto done;
+        }
+    }
+    if (!sample_limits_match(&opt->parent, settings, volume)) {
+        if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' has inconsistent parent block-limit counters", path);
+        opt_destroy(opt);
+        goto done;
+    }
+    const double best_metric_values[] = {
+        best_metrics.power_mult, best_metrics.heat_mult, best_metrics.cooling,
+        best_metrics.heat, best_metrics.net_heat, best_metrics.duty_cycle,
+        best_metrics.avg_mult, best_metrics.power, best_metrics.avg_power,
+        best_metrics.avg_breed, best_metrics.efficiency
+    };
+    for (size_t i = 0; i < sizeof(best_metric_values) / sizeof(best_metric_values[0]); ++i) {
+        if (!isfinite(best_metric_values[i])) {
+            if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' contains invalid best-design metrics", path);
+            opt_destroy(opt);
+            goto done;
+        }
+    }
+    if (has_net) {
+        const int expected_features = (int)dib_network_feature_count(opt->net);
+        dib_network_destroy(opt->net);
+        opt->net = NULL;
+        if (dib_network_load(f, &opt->net, expected_features) || dib_network_configure_map(opt->net, settings)) {
+            if (error && error_size) (void)snprintf(error, error_size, "cannot restore dibnn model or feature map from checkpoint '%s'", path);
+            opt_destroy(opt);
+            goto done;
+        }
+    }
+    if (evaluator_run(&opt->evaluator, opt->parent.state, &opt->parent.value) ||
+        evaluator_run(&opt->evaluator, opt->best.state, &opt->best.value)) {
+        if (error && error_size) (void)snprintf(error, error_size, "cannot evaluate restored checkpoint state '%s'", path);
+        opt_destroy(opt);
+        goto done;
+    }
+    /* The optimizer clears invalid cells from the best layout after evaluation;
+       preserve the pre-cleanup metrics used by its best-fitness comparison. */
+    opt->best.value.power_mult = best_metrics.power_mult;
+    opt->best.value.heat_mult = best_metrics.heat_mult;
+    opt->best.value.cooling = best_metrics.cooling;
+    opt->best.value.breed = best_metrics.breed;
+    opt->best.value.heat = best_metrics.heat;
+    opt->best.value.net_heat = best_metrics.net_heat;
+    opt->best.value.duty_cycle = best_metrics.duty_cycle;
+    opt->best.value.avg_mult = best_metrics.avg_mult;
+    opt->best.value.power = best_metrics.power;
+    opt->best.value.avg_power = best_metrics.avg_power;
+    opt->best.value.avg_breed = best_metrics.avg_breed;
+    opt->best.value.efficiency = best_metrics.efficiency;
+    opt->n_episode = meta.n_episode;
+    opt->n_stage = meta.n_stage;
+    opt->n_iteration = meta.n_iteration;
+    opt->n_converge = meta.n_converge;
+    opt->max_converge = meta.max_converge;
+    opt->infeasibility_penalty = meta.infeasibility_penalty;
+    opt->parent_fitness = meta.parent_fitness;
+    opt->inference_failed = meta.inference_failed != 0U;
+    opt->best_changed = meta.best_changed != 0U;
+    opt->rng.state = meta.rng_state;
+    opt->rng.inc = meta.rng_inc;
+    opt->total_steps = meta.total_steps;
+    opt->loss_pos = (size_t)meta.loss_pos;
+    opt->loss_count = (size_t)meta.loss_count;
+    memcpy(opt->loss_history, meta.loss_history, sizeof(opt->loss_history));
+    if (error && error_size) error[0] = '\0';
+    status = 0;
+done:
+    fclose(f);
+    return status;
+}

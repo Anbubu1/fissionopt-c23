@@ -1,0 +1,148 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+enum {
+    TILE_WATER = 0, TILE_REDSTONE, TILE_QUARTZ, TILE_GOLD, TILE_GLOWSTONE,
+    TILE_LAPIS, TILE_DIAMOND, TILE_HELIUM, TILE_ENDERIUM, TILE_CRYOTHEUM,
+    TILE_IRON, TILE_EMERALD, TILE_COPPER, TILE_TIN, TILE_MAGNESIUM,
+    TILE_ACTIVE_BASE = 15,
+    TILE_CELL = 30,
+    TILE_MODERATOR = 31,
+    TILE_AIR = 32,
+    TILE_COUNT = TILE_AIR
+};
+
+enum {
+    GOAL_POWER = 0,
+    GOAL_BREEDER = 1,
+    GOAL_EFFICIENCY = 2
+};
+
+#define FISSION_NEUTRON_REACH 4
+#define FISSION_MOD_POWER 1.0
+#define FISSION_MOD_HEAT 2.0
+#define FISSION_N_MINIBATCH 64
+#define FISSION_N_EPOCH 2
+#define FISSION_N_POOL 1000000U
+#define FISSION_N_CHILDREN 4
+#define FISSION_LOSS_HISTORY 256
+
+typedef struct {
+    int x, y, z;
+} Coord;
+
+typedef struct {
+    int size_x, size_y, size_z;
+    double fuel_base_power, fuel_base_heat;
+    int limit[TILE_COUNT];
+    double cooling_rates[TILE_CELL];
+    bool ensure_active_cooler_accessible;
+    bool ensure_heat_neutral;
+    int goal;
+    bool sym_x, sym_y, sym_z;
+    bool use_neural_net;
+} Settings;
+
+typedef struct {
+    Coord *invalid_tiles;
+    size_t invalid_count;
+    size_t invalid_capacity;
+    double power_mult, heat_mult, cooling;
+    int breed;
+    double heat, net_heat, duty_cycle, avg_mult, power, avg_power, avg_breed, efficiency;
+} Evaluation;
+
+typedef struct {
+    int *state;
+    int limit[TILE_COUNT];
+    Evaluation value;
+} Sample;
+
+typedef struct {
+    uint64_t state;
+    uint64_t inc;
+} Pcg32;
+
+typedef struct {
+    int size_x, size_y, size_z;
+    size_t volume;
+    int *mults;
+    int *rules;
+    unsigned char *is_active;
+    unsigned char *is_moderator_in_line;
+    unsigned char *visited;
+    size_t *stack;
+    const int *state;
+    const Settings *settings;
+} Evaluator;
+
+typedef struct DibNetwork DibNetwork;
+
+typedef struct {
+    const Settings *settings;
+    Evaluator evaluator;
+    Coord *allowed_coords;
+    size_t allowed_count;
+    int n_episode, n_stage, n_iteration;
+    int n_converge, max_converge;
+    double infeasibility_penalty;
+    double parent_fitness;
+    Sample parent, best;
+    Sample children[FISSION_N_CHILDREN];
+    Pcg32 rng;
+    DibNetwork *net;
+    bool inference_failed;
+    bool best_changed;
+    double loss_history[FISSION_LOSS_HISTORY];
+    size_t loss_pos;
+    size_t loss_count;
+    uint64_t total_steps;
+} Opt;
+
+void pcg32_seed(Pcg32 *rng, uint64_t seed, uint64_t sequence);
+uint32_t pcg32_next(Pcg32 *rng);
+uint32_t pcg32_bounded(Pcg32 *rng, uint32_t bound);
+double pcg32_unit(Pcg32 *rng);
+
+void settings_defaults(Settings *settings);
+int settings_validate(const Settings *settings, char *error, size_t error_size);
+
+size_t state_index(const Settings *settings, int x, int y, int z);
+void evaluation_init(Evaluation *evaluation);
+void evaluation_destroy(Evaluation *evaluation);
+int evaluator_init(Evaluator *evaluator, const Settings *settings);
+void evaluator_destroy(Evaluator *evaluator);
+int evaluator_run(Evaluator *evaluator, const int *state, Evaluation *result);
+
+int sample_init(Sample *sample, const Settings *settings);
+void sample_destroy(Sample *sample);
+int sample_copy(Sample *dst, const Sample *src, const Settings *settings);
+
+int opt_init(Opt *opt, const Settings *settings, uint64_t seed);
+void opt_destroy(Opt *opt);
+int opt_step(Opt *opt, double *loss_out);
+const char *tile_name(int tile);
+
+/* The neural network backend uses dibnn's term-by-term feed-forward model. */
+int dib_network_create(DibNetwork **out, int n_features, Pcg32 *rng);
+int dib_network_configure_map(DibNetwork *net, const Settings *settings);
+void dib_network_destroy(DibNetwork *net);
+int dib_network_infer(DibNetwork *net, const Sample *sample, const Settings *settings, double *prediction);
+int dib_network_train(DibNetwork *net, Pcg32 *rng, double *loss_out);
+int dib_network_append_trajectory(DibNetwork *net, const Sample *sample, const Settings *settings);
+void dib_network_new_trajectory(DibNetwork *net);
+int dib_network_finish_trajectory(DibNetwork *net, double target);
+size_t dib_network_trajectory_length(const DibNetwork *net);
+size_t dib_network_feature_count(const DibNetwork *net);
+int dib_network_save(FILE *stream, const DibNetwork *net);
+int dib_network_load(FILE *stream, DibNetwork **out, int n_features);
+
+/* INI and checkpoint interfaces. */
+int load_ini_file(const char *path, Settings *settings, char *error, size_t error_size);
+void print_ini_template(FILE *stream);
+int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, char *error, size_t error_size);
+int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error, size_t error_size);

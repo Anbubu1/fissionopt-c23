@@ -1,0 +1,311 @@
+#include "fission.h"
+
+#include <errno.h>
+#include <inttypes.h>
+#include <math.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/resource.h>
+
+#define DEFAULT_STATE_PATH "fissionopt.state"
+#define DEFAULT_SEED UINT64_C(5489)
+
+typedef struct {
+    const char *ini_path;
+    const char *continue_path;
+    const char *state_path;
+    bool state_explicit;
+    bool timeout_set;
+    bool oom_set;
+    double timeout_seconds;
+    double oom_mib;
+    bool ini_template;
+} CliOptions;
+
+static volatile sig_atomic_t stop_signal = 0;
+
+static void signal_handler(int signo) {
+    stop_signal = signo;
+}
+
+static void print_help(FILE *stream) {
+    (void)fputs(
+        "FissionOpt - pre-overhaul NuclearCraft fission reactor optimizer\n\n"
+        "Usage: fissionopt --ini PATH [OPTIONS]\n"
+        "       fissionopt --continue PATH [OPTIONS]\n\n"
+        "Options:\n"
+        "  -h, --help [OPTION]      Show this help, or brief help for OPTION.\n"
+        "      --ini PATH           Load algorithm settings from an INI file.\n"
+        "      --ini-template       Print a commented INI template and exit.\n"
+        "      --continue PATH      Resume an optimizer checkpoint. Settings are\n"
+        "                            restored from the checkpoint; --ini is not used.\n"
+        "      --state PATH         Write checkpoints to PATH (default: fissionopt.state).\n"
+        "      --timeout N          Stop after N seconds at the next completed optimizer\n"
+        "                            step, save state, and emit the best design. N is a\n"
+        "                            finite positive floating-point number.\n"
+        "      --oom N              Stop when process RSS reaches N MiB at the next\n"
+        "                            completed optimizer step; save state and emit the\n"
+        "                            best design. N is a finite positive float.\n\n"
+        "Output:\n"
+        "  Progress and diagnostics are written to stderr. When the run stops, one\n"
+        "  JSON object describing the best reactor design is written to stdout.\n"
+        "  SIGINT and SIGTERM request a safe-boundary checkpoint and final output.\n\n"
+        "Examples:\n"
+        "  fissionopt --ini reactor.ini --timeout 3600\n"
+        "  fissionopt --ini reactor.ini --oom 1024 --state run.state\n"
+        "  fissionopt --continue run.state --timeout 600\n"
+        "  fissionopt --ini-template > reactor.ini\n",
+        stream);
+}
+
+static bool print_option_help(FILE *stream, const char *option) {
+    if (!strcmp(option, "-h") || !strcmp(option, "--help") || !strcmp(option, "help")) {
+        (void)fputs("-h, --help [OPTION]\nShow the complete option list, or briefly describe one valid option when OPTION is supplied.\n", stream);
+    } else if (!strcmp(option, "--ini") || !strcmp(option, "ini")) {
+        (void)fputs("--ini PATH\nRead pre-overhaul optimizer settings from PATH. The INI file contains [core], [limits], and [cooling] sections.\n", stream);
+    } else if (!strcmp(option, "--ini-template") || !strcmp(option, "ini-template")) {
+        (void)fputs("--ini-template\nPrint a complete, commented example INI configuration to stdout and exit.\n", stream);
+    } else if (!strcmp(option, "--continue") || !strcmp(option, "continue")) {
+        (void)fputs("--continue PATH\nRestore the optimizer, RNG, network weights and optimizer state, replay pool, and configuration from PATH.\n", stream);
+    } else if (!strcmp(option, "--state") || !strcmp(option, "state")) {
+        (void)fputs("--state PATH\nChoose the checkpoint output path. Defaults to fissionopt.state, or to the --continue input path when resuming.\n", stream);
+    } else if (!strcmp(option, "--timeout") || !strcmp(option, "timeout")) {
+        (void)fputs("--timeout N\nStop after N seconds when the current optimizer step has completed. N must be finite and greater than zero.\n", stream);
+    } else if (!strcmp(option, "--oom") || !strcmp(option, "oom")) {
+        (void)fputs("--oom N\nStop when resident set size reaches N MiB, checked after each completed optimizer step. N must be finite and greater than zero.\n", stream);
+    } else {
+        (void)fprintf(stderr, "error: unknown help option '%s'\nUse --help to list valid options.\n", option);
+        return false;
+    }
+    return true;
+}
+
+static bool parse_positive_float(const char *arg, double *out) {
+    errno = 0;
+    char *end = NULL;
+    const double value = strtod(arg, &end);
+    if (errno || end == arg || *end != '\0' || !isfinite(value) || value <= 0.0) return false;
+    *out = value;
+    return true;
+}
+
+static int parse_cli(int argc, char **argv, CliOptions *options) {
+    memset(options, 0, sizeof(*options));
+    for (int i = 1; i < argc; ++i) {
+        const char *arg = argv[i];
+        if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) {
+            if (i + 1 < argc) {
+                if (!print_option_help(stdout, argv[i + 1])) return -1;
+            } else {
+                print_help(stdout);
+            }
+            return 1;
+        }
+        if (!strcmp(arg, "--ini-template")) {
+            options->ini_template = true;
+            continue;
+        }
+        if (!strcmp(arg, "--ini") || !strcmp(arg, "--continue") || !strcmp(arg, "--state") ||
+            !strcmp(arg, "--timeout") || !strcmp(arg, "--oom")) {
+            if (i + 1 >= argc) {
+                (void)fprintf(stderr, "error: %s requires a parameter\n", arg);
+                return -1;
+            }
+            const char *value = argv[++i];
+            const bool expects_path = !strcmp(arg, "--ini") || !strcmp(arg, "--continue") || !strcmp(arg, "--state");
+            if (expects_path && (!value[0] || value[0] == '-')) {
+                (void)fprintf(stderr, "error: %s requires a non-empty path, got '%s'\n", arg, value);
+                return -1;
+            }
+            if (!strcmp(arg, "--ini")) {
+                if (options->ini_path) { (void)fputs("error: --ini specified more than once\n", stderr); return -1; }
+                options->ini_path = value;
+            } else if (!strcmp(arg, "--continue")) {
+                if (options->continue_path) { (void)fputs("error: --continue specified more than once\n", stderr); return -1; }
+                options->continue_path = value;
+            } else if (!strcmp(arg, "--state")) {
+                if (options->state_explicit) { (void)fputs("error: --state specified more than once\n", stderr); return -1; }
+                options->state_path = value;
+                options->state_explicit = true;
+            } else if (!strcmp(arg, "--timeout")) {
+                if (options->timeout_set || !parse_positive_float(value, &options->timeout_seconds)) {
+                    (void)fprintf(stderr, "error: --timeout expects one finite, positive float (seconds)\n");
+                    return -1;
+                }
+                options->timeout_set = true;
+            } else {
+                if (options->oom_set || !parse_positive_float(value, &options->oom_mib)) {
+                    (void)fprintf(stderr, "error: --oom expects one finite, positive float (MiB)\n");
+                    return -1;
+                }
+                options->oom_set = true;
+            }
+            continue;
+        }
+        (void)fprintf(stderr, "error: unknown option '%s'\nUse --help for usage.\n", arg);
+        return -1;
+    }
+    if (options->ini_template) {
+        if (options->ini_path || options->continue_path || options->state_explicit || options->timeout_set || options->oom_set) {
+            (void)fputs("error: --ini-template cannot be combined with other options\n", stderr);
+            return -1;
+        }
+        return 1;
+    }
+    if ((options->ini_path != NULL) == (options->continue_path != NULL)) {
+        (void)fputs("error: specify exactly one of --ini PATH or --continue PATH\n", stderr);
+        return -1;
+    }
+    if (!options->state_explicit) {
+        options->state_path = options->continue_path ? options->continue_path : DEFAULT_STATE_PATH;
+    }
+    return 0;
+}
+
+static double monotonic_seconds(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0.0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static double current_rss_mib(void) {
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (f) {
+        unsigned long total_pages = 0UL, resident_pages = 0UL;
+        const int got = fscanf(f, "%lu %lu", &total_pages, &resident_pages);
+        (void)fclose(f);
+        (void)total_pages;
+        if (got == 2) {
+            const long page_size = sysconf(_SC_PAGESIZE);
+            if (page_size > 0) return ((double)resident_pages * (double)page_size) / (1024.0 * 1024.0);
+        }
+    }
+    struct rusage usage;
+    if (!getrusage(RUSAGE_SELF, &usage)) return (double)usage.ru_maxrss / 1024.0;
+    return 0.0;
+}
+
+static int emit_best_json(const Opt *opt, const Settings *s) {
+    const Evaluation *v = &opt->best.value;
+    if (printf("{\n  \"algorithm\": \"pre-overhaul\",\n  \"steps\": %" PRIu64 ",\n  \"episode\": %d,\n  \"stage\": %d,\n  \"iteration\": %d,\n  \"dimensions\": [%d, %d, %d],\n  \"metrics\": {\n    \"power\": %.17g,\n    \"heat\": %.17g,\n    \"cooling\": %.17g,\n    \"net_heat\": %.17g,\n    \"duty_cycle\": %.17g,\n    \"average_power\": %.17g,\n    \"average_breeding\": %.17g,\n    \"efficiency\": %.17g\n  },\n  \"blocks\": [\n",
+        opt->total_steps, opt->n_episode, opt->n_stage, opt->n_iteration,
+        s->size_x, s->size_y, s->size_z, v->power, v->heat, v->cooling,
+        v->net_heat, v->duty_cycle, v->avg_power, v->avg_breed, v->efficiency) < 0) return -1;
+    bool first = true;
+    for (int x = 0; x < s->size_x; ++x) {
+        for (int y = 0; y < s->size_y; ++y) {
+            for (int z = 0; z < s->size_z; ++z) {
+                const int tile = opt->best.state[state_index(s, x, y, z)];
+                if (tile == TILE_AIR) continue;
+                if (printf("    %s{\"x\": %d, \"y\": %d, \"z\": %d, \"tile\": \"%s\"}",
+                    first ? "" : ",\n", x, y, z, tile_name(tile)) < 0) return -1;
+                first = false;
+            }
+        }
+    }
+    if (printf("\n  ]\n}\n") < 0) return -1;
+    return fflush(stdout) ? -1 : 0;
+}
+
+static void install_signal_handlers(void) {
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = signal_handler;
+    sigemptyset(&action.sa_mask);
+    (void)sigaction(SIGINT, &action, NULL);
+    (void)sigaction(SIGTERM, &action, NULL);
+}
+
+int main(int argc, char **argv) {
+    install_signal_handlers();
+    CliOptions cli;
+    const int parse_status = parse_cli(argc, argv, &cli);
+    if (parse_status > 0) {
+        if (cli.ini_template) print_ini_template(stdout);
+        return 0;
+    }
+    if (parse_status < 0) return 2;
+
+    Settings settings;
+    Opt opt;
+    char error[512];
+    if (cli.continue_path) {
+        if (checkpoint_load(cli.continue_path, &opt, &settings, error, sizeof(error))) {
+            (void)fprintf(stderr, "error: %s\n", error);
+            return 1;
+        }
+    } else {
+        if (load_ini_file(cli.ini_path, &settings, error, sizeof(error))) {
+            (void)fprintf(stderr, "error: %s\n", error);
+            return 2;
+        }
+        if (opt_init(&opt, &settings, DEFAULT_SEED)) {
+            (void)fputs("error: failed to initialize optimizer or dibnn network\n", stderr);
+            return 1;
+        }
+    }
+
+    const double start = monotonic_seconds();
+    double last_report = start;
+    uint64_t last_report_steps = opt.total_steps;
+    const char *stop_reason = NULL;
+    int exit_status = 0;
+    double last_loss = NAN;
+
+    (void)fprintf(stderr, "fissionopt: %s, %dx%dx%d, neural-net=%s, checkpoint=%s\n",
+        cli.continue_path ? "resumed" : "started", settings.size_x, settings.size_y, settings.size_z,
+        settings.use_neural_net ? "enabled" : "disabled", cli.state_path);
+
+    /* Signals received during initialization are handled at this safe boundary. */
+    if (stop_signal == SIGINT) stop_reason = "SIGINT";
+    else if (stop_signal == SIGTERM) stop_reason = "SIGTERM";
+    /* Honour a very low cap immediately after initialization, before the first step. */
+    else if (cli.oom_set && current_rss_mib() >= cli.oom_mib) stop_reason = "OOM limit";
+
+    while (!stop_reason) {
+        if (opt_step(&opt, &last_loss)) {
+            stop_reason = "optimizer error";
+            exit_status = 1;
+            break;
+        }
+        const double now = monotonic_seconds();
+        const double rss_mib = current_rss_mib();
+        if (stop_signal) {
+            stop_reason = stop_signal == SIGINT ? "SIGINT" : "SIGTERM";
+        } else if (cli.timeout_set && now - start >= cli.timeout_seconds) {
+            stop_reason = "timeout";
+        } else if (cli.oom_set && rss_mib >= cli.oom_mib) {
+            stop_reason = "OOM limit";
+        }
+        if (now - last_report >= 5.0 || opt.total_steps - last_report_steps >= 100000U) {
+            if (isfinite(last_loss)) {
+                (void)fprintf(stderr, "progress: step=%" PRIu64 " episode=%d stage=%d iteration=%d rss=%.1f MiB loss=%.9g\n",
+                    opt.total_steps, opt.n_episode, opt.n_stage, opt.n_iteration, rss_mib, last_loss);
+            } else {
+                (void)fprintf(stderr, "progress: step=%" PRIu64 " episode=%d stage=%d iteration=%d rss=%.1f MiB\n",
+                    opt.total_steps, opt.n_episode, opt.n_stage, opt.n_iteration, rss_mib);
+            }
+            last_report = now;
+            last_report_steps = opt.total_steps;
+        }
+    }
+
+    (void)fprintf(stderr, "fissionopt: stopping (%s), step=%" PRIu64 ", rss=%.1f MiB\n",
+        stop_reason ? stop_reason : "requested", opt.total_steps, current_rss_mib());
+    if (checkpoint_save(cli.state_path, &opt, &settings, error, sizeof(error))) {
+        (void)fprintf(stderr, "error: checkpoint failed: %s\n", error);
+        exit_status = 1;
+    } else {
+        (void)fprintf(stderr, "fissionopt: checkpoint saved to %s\n", cli.state_path);
+    }
+    if (emit_best_json(&opt, &settings)) {
+        (void)fputs("error: failed to write JSON result to stdout\n", stderr);
+        exit_status = 1;
+    }
+    opt_destroy(&opt);
+    return exit_status;
+}

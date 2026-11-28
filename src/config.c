@@ -1,0 +1,192 @@
+#include "fission.h"
+
+#include "ini.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+static const double default_rates[TILE_CELL] = {
+    60, 90, 90, 120, 130, 120, 150, 140, 120, 160, 80, 160, 80, 120, 110,
+    150, 3200, 3000, 4800, 4000, 2800, 7000, 6600, 5400, 6400, 2400, 3600, 2600, 3000, 3600
+};
+
+typedef struct {
+    Settings *settings;
+    char error[256];
+} IniContext;
+
+static void set_error(IniContext *ctx, const char *section, const char *name, const char *why) {
+    (void)snprintf(ctx->error, sizeof(ctx->error), "[%s] %s: %s", section, name, why);
+}
+
+static bool parse_int(const char *value, int *out) {
+    errno = 0;
+    char *end = NULL;
+    const long x = strtol(value, &end, 10);
+    if (errno || end == value || *end != '\0' || x < INT32_MIN || x > INT32_MAX) return false;
+    *out = (int)x;
+    return true;
+}
+
+static bool parse_double(const char *value, double *out) {
+    errno = 0;
+    char *end = NULL;
+    const double x = strtod(value, &end);
+    if (errno || end == value || *end != '\0' || !isfinite(x)) return false;
+    *out = x;
+    return true;
+}
+
+static bool parse_bool(const char *value, bool *out) {
+    if (!strcasecmp(value, "true") || !strcasecmp(value, "yes") || !strcmp(value, "1") || !strcasecmp(value, "on")) {
+        *out = true;
+        return true;
+    }
+    if (!strcasecmp(value, "false") || !strcasecmp(value, "no") || !strcmp(value, "0") || !strcasecmp(value, "off")) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static int tile_from_name(const char *name) {
+    for (int tile = 0; tile < TILE_AIR; ++tile) {
+        if (!strcmp(name, tile_name(tile))) return tile;
+    }
+    return -1;
+}
+
+static int config_handler(void *user, const char *section, const char *name, const char *value) {
+    IniContext *ctx = user;
+    Settings *s = ctx->settings;
+    int iv = 0;
+    double dv = 0.0;
+    bool bv = false;
+
+    if (!strcasecmp(section, "core")) {
+        if (!strcasecmp(name, "size_x") || !strcasecmp(name, "size_y") || !strcasecmp(name, "size_z")) {
+            if (!parse_int(value, &iv) || iv <= 0) { set_error(ctx, section, name, "expected a positive integer"); return 0; }
+            if (!strcasecmp(name, "size_x")) s->size_x = iv;
+            else if (!strcasecmp(name, "size_y")) s->size_y = iv;
+            else s->size_z = iv;
+            return 1;
+        }
+        if (!strcasecmp(name, "fuel_base_power") || !strcasecmp(name, "fuel_base_heat")) {
+            if (!parse_double(value, &dv) || dv <= 0.0) { set_error(ctx, section, name, "expected a finite positive number"); return 0; }
+            if (!strcasecmp(name, "fuel_base_power")) s->fuel_base_power = dv;
+            else s->fuel_base_heat = dv;
+            return 1;
+        }
+        if (!strcasecmp(name, "ensure_active_cooler_accessible") || !strcasecmp(name, "ensure_heat_neutral") ||
+            !strcasecmp(name, "sym_x") || !strcasecmp(name, "sym_y") || !strcasecmp(name, "sym_z") ||
+            !strcasecmp(name, "use_neural_net")) {
+            if (!parse_bool(value, &bv)) { set_error(ctx, section, name, "expected true/false, yes/no, on/off, or 1/0"); return 0; }
+            if (!strcasecmp(name, "ensure_active_cooler_accessible")) s->ensure_active_cooler_accessible = bv;
+            else if (!strcasecmp(name, "ensure_heat_neutral")) s->ensure_heat_neutral = bv;
+            else if (!strcasecmp(name, "sym_x")) s->sym_x = bv;
+            else if (!strcasecmp(name, "sym_y")) s->sym_y = bv;
+            else if (!strcasecmp(name, "sym_z")) s->sym_z = bv;
+            else s->use_neural_net = bv;
+            return 1;
+        }
+        if (!strcasecmp(name, "goal")) {
+            if (!strcasecmp(value, "power")) s->goal = GOAL_POWER;
+            else if (!strcasecmp(value, "breeder")) s->goal = GOAL_BREEDER;
+            else if (!strcasecmp(value, "efficiency")) s->goal = GOAL_EFFICIENCY;
+            else { set_error(ctx, section, name, "expected power, breeder, or efficiency"); return 0; }
+            return 1;
+        }
+        set_error(ctx, section, name, "unknown core setting");
+        return 0;
+    }
+
+    if (!strcasecmp(section, "limits")) {
+        const int tile = tile_from_name(name);
+        if (tile < 0) { set_error(ctx, section, name, "unknown tile name"); return 0; }
+        if (!parse_int(value, &iv) || iv < -1) { set_error(ctx, section, name, "expected -1 (unlimited) or a non-negative integer"); return 0; }
+        s->limit[tile] = iv;
+        return 1;
+    }
+
+    if (!strcasecmp(section, "cooling")) {
+        const int tile = tile_from_name(name);
+        if (tile < 0 || tile >= TILE_CELL) { set_error(ctx, section, name, "expected a cooler tile name"); return 0; }
+        if (!parse_double(value, &dv) || dv < 0.0) { set_error(ctx, section, name, "expected a finite non-negative number"); return 0; }
+        s->cooling_rates[tile] = dv;
+        return 1;
+    }
+
+    set_error(ctx, section, name, "unknown section (use core, limits, or cooling)");
+    return 0;
+}
+
+void print_ini_template(FILE *stream) {
+    (void)fputs(
+        "; FissionOpt pre-overhaul configuration. All dimensions are the interior size.\n"
+        "; Fuel base power/heat are the values displayed in the NuclearCraft fuel tooltip.\n"
+        "; This example uses the default TBU fuel and default cooling-rate preset.\n\n"
+        "[core]\n"
+        "; Reactor interior dimensions.\n"
+        "size_x = 7\n"
+        "size_y = 7\n"
+        "size_z = 7\n"
+        "; Example TBU fuel: base power 60 RF/t and base heat 18 H/t.\n"
+        "fuel_base_power = 60\n"
+        "fuel_base_heat = 18\n"
+        "; Active coolers must have a path through air / their own cooler type to\n"
+        "; the exterior casing.\n"
+        "ensure_active_cooler_accessible = true\n"
+        "; Reject designs whose heat production exceeds cooling.\n"
+        "ensure_heat_neutral = true\n"
+        "; Optimization objective: power, breeder, or efficiency.\n"
+        "goal = power\n"
+        "; Mirror mutations across the selected reactor axes.\n"
+        "sym_x = true\n"
+        "sym_y = true\n"
+        "sym_z = true\n"
+        "; Enable the dibnn-guided reinforcement-learning stage. This retains a\n"
+        "; replay pool (up to one million feature vectors); use --oom to cap RSS.\n"
+        "use_neural_net = true\n\n"
+        "[limits]\n"
+        "; Maximum counts. -1 means unlimited; 0 prohibits a tile. These are\n"
+        "; per-physical-block limits, so symmetry is accounted for automatically.\n"
+        "water = -1\nredstone = -1\nquartz = -1\ngold = -1\nglowstone = -1\n"
+        "lapis = -1\ndiamond = -1\nhelium = -1\nenderium = -1\ncryotheum = -1\n"
+        "iron = -1\nemerald = -1\ncopper = -1\ntin = -1\nmagnesium = -1\n"
+        "active_water = -1\nactive_redstone = -1\nactive_quartz = -1\nactive_gold = -1\nactive_glowstone = -1\n"
+        "active_lapis = -1\nactive_diamond = -1\nactive_helium = -1\nactive_enderium = -1\nactive_cryotheum = -1\n"
+        "active_iron = -1\nactive_emerald = -1\nactive_copper = -1\nactive_tin = -1\nactive_magnesium = -1\n"
+        "fuel_cell = -1\nmoderator = -1\n\n"
+        "[cooling]\n"
+        "; Cooling rates in H/t. The active_* keys configure active cooler variants.\n"
+        "water = 60\nredstone = 90\nquartz = 90\ngold = 120\nglowstone = 130\n"
+        "lapis = 120\ndiamond = 150\nhelium = 140\nenderium = 120\ncryotheum = 160\n"
+        "iron = 80\nemerald = 160\ncopper = 80\ntin = 120\nmagnesium = 110\n"
+        "active_water = 150\nactive_redstone = 3200\nactive_quartz = 3000\nactive_gold = 4800\nactive_glowstone = 4000\n"
+        "active_lapis = 2800\nactive_diamond = 7000\nactive_helium = 6600\nactive_enderium = 5400\nactive_cryotheum = 6400\n"
+        "active_iron = 2400\nactive_emerald = 3600\nactive_copper = 2600\nactive_tin = 3000\nactive_magnesium = 3600\n",
+        stream);
+}
+
+int load_ini_file(const char *path, Settings *settings, char *error, size_t error_size) {
+    if (!path || !settings) return -1;
+    settings_defaults(settings);
+    memcpy(settings->cooling_rates, default_rates, sizeof(default_rates));
+    IniContext context = {.settings = settings, .error = {0}};
+    const int line = ini_parse(path, config_handler, &context);
+    if (line < 0) {
+        if (error && error_size) (void)snprintf(error, error_size, "cannot open or read INI file '%s'", path);
+        return -1;
+    }
+    if (line > 0) {
+        if (error && error_size) (void)snprintf(error, error_size, "INI parse error at line %d%s%s", line,
+            context.error[0] ? ": " : "", context.error);
+        return -1;
+    }
+    if (settings_validate(settings, error, error_size)) return -1;
+    return 0;
+}

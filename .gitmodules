@@ -1,0 +1,12 @@
+[submodule "dibnn"]
+	path = dibnn
+	url = https://git.code.sf.net/p/dibnn/code
+[submodule "inih"]
+	path = inih
+	url = https://github.com/benhoyt/inih
+[submodule "vendor/dibnn"]
+	path = vendor/dibnn
+	url = https://git.code.sf.net/p/dibnn/code
+[submodule "deps/inih"]
+	path = deps/inih
+	url = https://github.com/benhoyt/inih
