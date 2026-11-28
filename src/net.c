@@ -1,29 +1,32 @@
 #include "fission.h"
 
-#include "dib_defs.h"
-#include "dib_ff.h"
-#include "dib_ff_tools.h"
-
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define DIBNN_HIDDEN1_NODES 128
-#define DIBNN_HIDDEN2_NODES 64
-#define DIBNN_LEARNING_RATE 0.01
-#define DIBNN_BETA1 0.9
-#define DIBNN_BETA2 0.999
-#define DIBNN_EPSILON 1e-8
+#define NET_H1 128
+#define NET_H2 64
+#define NET_LEAK 0.1
+#define NET_LEARNING_RATE 0.01
+#define NET_BETA1 0.9
+#define NET_BETA2 0.999
+#define NET_EPSILON 1e-8
 
-struct DibNetwork {
-    dib_ml_t *model;
+typedef struct {
+    size_t w1, b1, w2, b2, w3, b3, total;
+} NetLayout;
+
+struct Net {
     int n_features;
     int n_coefficients;
     int map_size;
     int tile_map[TILE_AIR + 1];
+    NetLayout layout;
     double *coefficients;
     double *moment1;
     double *moment2;
+    double *gradient;
+    double *features;
     double m_corrector;
     double r_corrector;
     uint64_t training_steps;
@@ -35,27 +38,89 @@ struct DibNetwork {
     size_t write_position;
 };
 
-static void activation_leaky_clamp(dib_real x, dib_real *y, dib_real *dy, dib_real *d2y) {
-    if (x < -1.0) {
-        *y = 0.1 * x - 1.0;
-        if (dy) *dy = 0.1;
-    } else if (x > 1.0) {
-        *y = 0.1 * x + 1.0;
-        if (dy) *dy = 0.1;
-    } else {
-        *y = 1.1 * x;
-        if (dy) *dy = fabs(x) < 1.0 ? 1.1 : 0.1;
+static NetLayout make_layout(size_t nf) {
+    NetLayout l;
+    l.w1 = 0U;
+    l.b1 = l.w1 + (size_t)NET_H1 * nf;
+    l.w2 = l.b1 + NET_H1;
+    l.b2 = l.w2 + (size_t)NET_H2 * NET_H1;
+    l.w3 = l.b2 + NET_H2;
+    l.b3 = l.w3 + NET_H2;
+    l.total = l.b3 + 1U;
+    return l;
+}
+
+static inline double act(double x) {
+    return NET_LEAK * x + (x < -1.0 ? -1.0 : (x > 1.0 ? 1.0 : x));
+}
+
+static inline double dact(double x) {
+    return NET_LEAK + (fabs(x) < 1.0 ? 1.0 : 0.0);
+}
+
+typedef struct {
+    double z1[NET_H1], a1[NET_H1];
+    double z2[NET_H2], a2[NET_H2];
+} NetScratch;
+
+static double net_forward(const Net *net, const double *x, NetScratch *s) {
+    const NetLayout *l = &net->layout;
+    const double *p = net->coefficients;
+    const size_t nf = (size_t)net->n_features;
+    for (size_t i = 0U; i < NET_H1; ++i) {
+        const double *w = p + l->w1 + i * nf;
+        double sum = p[l->b1 + i];
+        for (size_t j = 0U; j < nf; ++j) sum += w[j] * x[j];
+        s->z1[i] = sum;
+        s->a1[i] = act(sum);
     }
-    if (d2y) *d2y = 0.0;
+    for (size_t i = 0U; i < NET_H2; ++i) {
+        const double *w = p + l->w2 + i * NET_H1;
+        double sum = p[l->b2 + i];
+        for (size_t j = 0U; j < NET_H1; ++j) sum += w[j] * s->a1[j];
+        s->z2[i] = sum;
+        s->a2[i] = act(sum);
+    }
+    double out = p[l->b3];
+    for (size_t i = 0U; i < NET_H2; ++i) out += p[l->w3 + i] * s->a2[i];
+    return out;
 }
 
-static void activation_linear(dib_real x, dib_real *y, dib_real *dy, dib_real *d2y) {
-    *y = x;
-    if (dy) *dy = 1.0;
-    if (d2y) *d2y = 0.0;
+static double net_backward(const Net *net, const double *x, double target, double scale, double *grad) {
+    const NetLayout *l = &net->layout;
+    const double *p = net->coefficients;
+    const size_t nf = (size_t)net->n_features;
+    NetScratch s;
+    const double out = net_forward(net, x, &s);
+    const double g = scale * 2.0 * (out - target);
+    double d1[NET_H1] = {0.0};
+    double d2[NET_H2];
+
+    grad[l->b3] += g;
+    for (size_t i = 0U; i < NET_H2; ++i) {
+        grad[l->w3 + i] += g * s.a2[i];
+        d2[i] = g * p[l->w3 + i] * dact(s.z2[i]);
+        grad[l->b2 + i] += d2[i];
+    }
+    for (size_t i = 0U; i < NET_H2; ++i) {
+        const double *w = p + l->w2 + i * NET_H1;
+        double *gw = grad + l->w2 + i * NET_H1;
+        const double di = d2[i];
+        for (size_t j = 0U; j < NET_H1; ++j) {
+            gw[j] += di * s.a1[j];
+            d1[j] += di * w[j];
+        }
+    }
+    for (size_t j = 0U; j < NET_H1; ++j) {
+        const double dj = d1[j] * dact(s.z1[j]);
+        double *gw = grad + l->w1 + j * nf;
+        grad[l->b1 + j] += dj;
+        for (size_t k = 0U; k < nf; ++k) gw[k] += dj * x[k];
+    }
+    return out;
 }
 
-static int build_feature_map(DibNetwork *net, const Settings *settings) {
+static int build_feature_map(Net *net, const Settings *settings) {
     int expected[TILE_AIR + 1];
     for (int i = 0; i <= TILE_AIR; ++i) expected[i] = -1;
     int map_size = 0;
@@ -75,82 +140,27 @@ static int build_feature_map(DibNetwork *net, const Settings *settings) {
     return 0;
 }
 
-/* dib_ff_add_layer computes later-layer node offsets without accounting for
- * the constant input slot used when const_val is positive. Its own evaluator
- * reserves that slot after the ordinary inputs. Correct the newly-created
- * layer's ordinary-parent indices by one; keep each bias parent at ff->nin. */
-static int add_dense_layer(dib_ff *ff, dib_int nin, dib_int nout, dib_act_fn activation, bool first_layer) {
-    const dib_int first_node = ff->n;
-    if (dib_ff_add_layer(ff, nin, nout, activation, 0, 1)) return -1;
-    if (!first_layer) {
-        for (dib_int i = first_node; i < ff->n; ++i) {
-            for (dib_int j = 0; j < nin; ++j) ++ff->node[i].parent_ind[j];
-        }
-    }
-    return 0;
-}
-
 static double random_normal(Pcg32 *rng) {
     const double u1 = ((double)pcg32_next(rng) + 0.5) / 4294967296.0;
     const double u2 = pcg32_unit(rng);
     return sqrt(-2.0 * log(u1)) * cos(6.283185307179586476925286766559 * u2);
 }
 
-static int initialize_coefficients(DibNetwork *net, Pcg32 *rng) {
-    size_t p = 0U;
-    const int layer_inputs[3] = {net->n_features, DIBNN_HIDDEN1_NODES, DIBNN_HIDDEN2_NODES};
-    const int layer_outputs[3] = {DIBNN_HIDDEN1_NODES, DIBNN_HIDDEN2_NODES, 1};
-    for (int layer = 0; layer < 3; ++layer) {
-        const double scale = 1.0 / sqrt((double)layer_inputs[layer]);
-        for (int node = 0; node < layer_outputs[layer]; ++node) {
-            for (int input = 0; input < layer_inputs[layer]; ++input) {
-                if (p >= (size_t)net->n_coefficients) return -1;
-                net->coefficients[p++] = random_normal(rng) * scale;
-            }
-            if (p >= (size_t)net->n_coefficients) return -1;
-            net->coefficients[p++] = 0.0; /* bias */
-        }
-    }
-    return p == (size_t)net->n_coefficients ? 0 : -1;
+static void init_weights(double *w, size_t count, size_t fan_in, Pcg32 *rng) {
+    const double scale = 1.0 / sqrt((double)fan_in);
+    for (size_t i = 0U; i < count; ++i) w[i] = random_normal(rng) * scale;
 }
 
-static int prepare_dibnn_workspace(dib_ml_t *model, int ncoef) {
-    dib_ff *ff = model ? (dib_ff *)model->param : NULL;
-    if (!ff || ff->ws || ff->n <= ff->nout || ff->nout <= 0 || ncoef != ff->ncoef) return -1;
-
-    dib_ff_workspace *ws = calloc(1U, sizeof(*ws));
-    if (!ws) return -1;
-    const size_t node_count = (size_t)ff->n;
-    const size_t hidden_count = (size_t)(ff->n - ff->nout);
-    const size_t input_count = (size_t)ff->nin + (ff->const_val > 0.0 ? 1U : 0U);
-    if (node_count > SIZE_MAX / sizeof(*ws->dzdc) ||
-        node_count > SIZE_MAX - input_count - 1U ||
-        node_count + input_count + 1U > SIZE_MAX / sizeof(*ws->val) ||
-        hidden_count > SIZE_MAX / (size_t)ncoef / sizeof(*ws->dzdc_dealloc)) {
-        free(ws);
-        return -1;
-    }
-    ws->val = malloc((node_count + input_count + 1U) * sizeof(*ws->val));
-    ws->dzdc = malloc(node_count * sizeof(*ws->dzdc));
-    ws->dzdc_dealloc = malloc(hidden_count * (size_t)ncoef * sizeof(*ws->dzdc_dealloc));
-    if (!ws->val || !ws->dzdc || !ws->dzdc_dealloc) {
-        free(ws->val);
-        free(ws->dzdc);
-        free(ws->dzdc_dealloc);
-        free(ws);
-        return -1;
-    }
-    for (size_t i = 0; i < hidden_count; ++i)
-        ws->dzdc[i] = ws->dzdc_dealloc + i * (size_t)ncoef;
-    ws->nextra = ff->maxnsave - ff->nout;
-    ws->offset = 0;
-    ws->d2zdc2 = NULL;
-    if (ff->const_val > 0.0) ws->val[ff->nin] = ff->const_val;
-    ff->ws = ws;
-    return 0;
+static void initialize_coefficients(Net *net, Pcg32 *rng) {
+    const NetLayout *l = &net->layout;
+    const size_t nf = (size_t)net->n_features;
+    /* Biases stay zero (calloc). */
+    init_weights(net->coefficients + l->w1, (size_t)NET_H1 * nf, nf, rng);
+    init_weights(net->coefficients + l->w2, (size_t)NET_H2 * NET_H1, NET_H1, rng);
+    init_weights(net->coefficients + l->w3, NET_H2, NET_H2, rng);
 }
 
-static int make_features(const DibNetwork *net, const Sample *sample, const Settings *settings, double *features) {
+static int make_features(const Net *net, const Sample *sample, const Settings *settings, double *features) {
     if (!sample || !sample->state || !features) return -1;
     memset(features, 0, (size_t)net->n_features * sizeof(*features));
     const size_t volume = (size_t)settings->size_x * (size_t)settings->size_y * (size_t)settings->size_z;
@@ -167,20 +177,18 @@ static int make_features(const DibNetwork *net, const Sample *sample, const Sett
         }
     }
     const size_t stats = (size_t)(net->map_size * 2 - 1);
-    /* Match FissionNet.cpp: power, heat, cooling, duty cycle, efficiency. */
+    /* Block histograms, invalid-block histograms, then power, heat and cooling
+     * statistics are normalized by volume; duty cycle and efficiency are not. */
     features[stats + 0U] = sample->value.power_mult;
     features[stats + 1U] = sample->value.heat_mult;
     features[stats + 2U] = sample->value.cooling / settings->fuel_base_heat;
-    features[stats + 3U] = sample->value.duty_cycle;
-    features[stats + 4U] = sample->value.efficiency;
-    for (int i = 0; i < net->n_features; ++i) features[i] /= (double)volume;
-    /* These two scalar features are deliberately not normalized. */
+    for (size_t i = 0U; i < stats + 3U; ++i) features[i] /= (double)volume;
     features[stats + 3U] = sample->value.duty_cycle;
     features[stats + 4U] = sample->value.efficiency;
     return 0;
 }
 
-static int pool_reserve(DibNetwork *net, size_t need) {
+static int pool_reserve(Net *net, size_t need) {
     if (need <= net->pool_capacity) return 0;
     size_t capacity = net->pool_capacity ? net->pool_capacity : 1024U;
     while (capacity < need) {
@@ -204,72 +212,63 @@ static int pool_reserve(DibNetwork *net, size_t need) {
     return 0;
 }
 
-static int model_predict(DibNetwork *net, const double *features, double *prediction, double *gradient) {
-    double y[1] = {0.0};
-    double *dy_rows[1] = {gradient};
-    const int status = dib_ml_model_func(net->model, net->coefficients,
-        (dib_real *)features, y, gradient ? dy_rows : NULL, NULL);
-    if (status) return -1;
-    *prediction = y[0];
-    return 0;
-}
-
-int dib_network_create(DibNetwork **out, int n_features, Pcg32 *rng) {
-    if (!out || n_features <= 0 || !rng) return -1;
-    *out = NULL;
-    DibNetwork *net = calloc(1U, sizeof(*net));
-    if (!net) return -1;
+static Net *net_alloc(int n_features) {
+    if (n_features <= 0) return NULL;
+    Net *net = calloc(1U, sizeof(*net));
+    if (!net) return NULL;
     net->n_features = n_features;
     net->m_corrector = 1.0;
     net->r_corrector = 1.0;
-    net->model = dib_ff_alloc(0);
-    if (!net->model || !net->model->param) goto fail;
-    dib_ff *ff = (dib_ff *)net->model->param;
-    ff->const_val = 1.0;
-    if (add_dense_layer(ff, (dib_int)n_features, DIBNN_HIDDEN1_NODES, activation_leaky_clamp, true) ||
-        add_dense_layer(ff, DIBNN_HIDDEN1_NODES, DIBNN_HIDDEN2_NODES, activation_leaky_clamp, false) ||
-        add_dense_layer(ff, DIBNN_HIDDEN2_NODES, 1, activation_linear, false)) goto fail;
-    dib_int nin = 0, nout = 0, ncoef = 0;
-    dib_ml_info(net->model, &nin, &nout, &ncoef);
-    if (nin != n_features || nout != 1 || ncoef <= 0) goto fail;
-    net->n_coefficients = (int)ncoef;
-    net->coefficients = calloc((size_t)ncoef, sizeof(*net->coefficients));
-    net->moment1 = calloc((size_t)ncoef, sizeof(*net->moment1));
-    net->moment2 = calloc((size_t)ncoef, sizeof(*net->moment2));
-    if (!net->coefficients || !net->moment1 || !net->moment2) goto fail;
-    if (initialize_coefficients(net, rng) || prepare_dibnn_workspace(net->model, net->n_coefficients)) goto fail;
-    *out = net;
-    return 0;
-fail:
-    dib_network_destroy(net);
-    return -1;
+    net->layout = make_layout((size_t)n_features);
+    if (net->layout.total > (size_t)INT32_MAX) { free(net); return NULL; }
+    net->n_coefficients = (int)net->layout.total;
+    net->coefficients = calloc(net->layout.total, sizeof(*net->coefficients));
+    net->moment1 = calloc(net->layout.total, sizeof(*net->moment1));
+    net->moment2 = calloc(net->layout.total, sizeof(*net->moment2));
+    net->gradient = calloc(net->layout.total, sizeof(*net->gradient));
+    net->features = calloc((size_t)n_features, sizeof(*net->features));
+    if (!net->coefficients || !net->moment1 || !net->moment2 || !net->gradient || !net->features) {
+        net_destroy(net);
+        return NULL;
+    }
+    return net;
 }
 
-void dib_network_destroy(DibNetwork *net) {
+int net_create(Net **out, int n_features, Pcg32 *rng) {
+    if (!out || !rng) return -1;
+    *out = NULL;
+    Net *net = net_alloc(n_features);
+    if (!net) return -1;
+    initialize_coefficients(net, rng);
+    *out = net;
+    return 0;
+}
+
+void net_destroy(Net *net) {
     if (!net) return;
-    if (net->model) dib_ml_free(net->model);
     free(net->coefficients);
     free(net->moment1);
     free(net->moment2);
+    free(net->gradient);
+    free(net->features);
     free(net->pool_features);
     free(net->pool_targets);
     free(net);
 }
 
-size_t dib_network_feature_count(const DibNetwork *net) {
+size_t net_feature_count(const Net *net) {
     return net ? (size_t)net->n_features : 0U;
 }
 
-int dib_network_infer(DibNetwork *net, const Sample *sample, const Settings *settings, double *prediction) {
+int net_infer(Net *net, const Sample *sample, const Settings *settings, double *prediction) {
     if (!net || !sample || !settings || !prediction) return -1;
-    double *features = malloc((size_t)net->n_features * sizeof(*features));
-    if (!features) return -1;
-    const int status = make_features(net, sample, settings, features) || model_predict(net, features, prediction, NULL);
-    free(features);
-    return status ? -1 : 0;
+    if (make_features(net, sample, settings, net->features)) return -1;
+    NetScratch s;
+    *prediction = net_forward(net, net->features, &s);
+    return 0;
 }
 
-int dib_network_append_trajectory(DibNetwork *net, const Sample *sample, const Settings *settings) {
+int net_append_trajectory(Net *net, const Sample *sample, const Settings *settings) {
     if (!net || !sample || !settings) return -1;
     if (net->pool_count < FISSION_N_POOL && pool_reserve(net, net->pool_count + 1U)) return -1;
     size_t pos;
@@ -284,11 +283,11 @@ int dib_network_append_trajectory(DibNetwork *net, const Sample *sample, const S
     return 0;
 }
 
-void dib_network_new_trajectory(DibNetwork *net) {
+void net_new_trajectory(Net *net) {
     if (net) net->trajectory_length = 0U;
 }
 
-int dib_network_finish_trajectory(DibNetwork *net, double target) {
+int net_finish_trajectory(Net *net, double target) {
     if (!net || !net->pool_count || net->trajectory_length > net->pool_count) return -1;
     size_t pos = net->write_position;
     for (size_t i = 0; i < net->trajectory_length; ++i) {
@@ -300,46 +299,38 @@ int dib_network_finish_trajectory(DibNetwork *net, double target) {
     return 0;
 }
 
-size_t dib_network_trajectory_length(const DibNetwork *net) {
+size_t net_trajectory_length(const Net *net) {
     return net ? net->trajectory_length : 0U;
 }
 
-int dib_network_train(DibNetwork *net, Pcg32 *rng, double *loss_out) {
+int net_train(Net *net, Pcg32 *rng, double *loss_out) {
     if (!net || !rng || net->pool_count == 0U) return -1;
-    double *gradient = calloc((size_t)net->n_coefficients, sizeof(*gradient));
-    double *jacobian = malloc((size_t)net->n_coefficients * sizeof(*jacobian));
-    double *input = malloc((size_t)net->n_features * sizeof(*input));
-    if (!gradient || !jacobian || !input) {
-        free(gradient); free(jacobian); free(input);
-        return -1;
-    }
+    const size_t n = (size_t)net->n_coefficients;
+    double *grad = net->gradient;
+    memset(grad, 0, n * sizeof(*grad));
     double loss = 0.0;
+    const double inv_batch = 1.0 / (double)FISSION_N_MINIBATCH;
     for (int i = 0; i < FISSION_N_MINIBATCH; ++i) {
         const size_t row = (size_t)pcg32_bounded(rng, (uint32_t)net->pool_count);
-        const double *source = net->pool_features + row * (size_t)net->n_features;
-        memcpy(input, source, (size_t)net->n_features * sizeof(*input));
-        double prediction = 0.0;
-        if (model_predict(net, input, &prediction, jacobian)) {
-            free(gradient); free(jacobian); free(input);
-            return -1;
-        }
-        const double difference = prediction - net->pool_targets[row];
-        loss += difference * difference / (double)FISSION_N_MINIBATCH;
-        const double factor = 2.0 * difference / (double)FISSION_N_MINIBATCH;
-        for (int j = 0; j < net->n_coefficients; ++j) gradient[j] += factor * jacobian[j];
+        const double *x = net->pool_features + row * (size_t)net->n_features;
+        const double target = net->pool_targets[row];
+        const double prediction = net_backward(net, x, target, inv_batch, grad);
+        const double difference = prediction - target;
+        loss += difference * difference * inv_batch;
     }
-    net->m_corrector *= DIBNN_BETA1;
-    net->r_corrector *= DIBNN_BETA2;
+    net->m_corrector *= NET_BETA1;
+    net->r_corrector *= NET_BETA2;
     ++net->training_steps;
-    for (int j = 0; j < net->n_coefficients; ++j) {
-        const double g = gradient[j];
-        net->moment1[j] = DIBNN_BETA1 * net->moment1[j] + (1.0 - DIBNN_BETA1) * g;
-        net->moment2[j] = DIBNN_BETA2 * net->moment2[j] + (1.0 - DIBNN_BETA2) * g * g;
-        const double m_hat = net->moment1[j] / (1.0 - net->m_corrector);
-        const double v_hat = net->moment2[j] / (1.0 - net->r_corrector);
-        net->coefficients[j] -= DIBNN_LEARNING_RATE * m_hat / (sqrt(v_hat) + DIBNN_EPSILON);
+    const double m_scale = 1.0 / (1.0 - net->m_corrector);
+    const double r_scale = 1.0 / (1.0 - net->r_corrector);
+    for (size_t j = 0U; j < n; ++j) {
+        const double g = grad[j];
+        net->moment1[j] = NET_BETA1 * net->moment1[j] + (1.0 - NET_BETA1) * g;
+        net->moment2[j] = NET_BETA2 * net->moment2[j] + (1.0 - NET_BETA2) * g * g;
+        const double m_hat = net->moment1[j] * m_scale;
+        const double v_hat = net->moment2[j] * r_scale;
+        net->coefficients[j] -= NET_LEARNING_RATE * m_hat / (sqrt(v_hat) + NET_EPSILON);
     }
-    free(gradient); free(jacobian); free(input);
     if (loss_out) *loss_out = loss;
     return 0;
 }
@@ -354,7 +345,7 @@ static int read_block(FILE *stream, void *ptr, size_t size, size_t count) {
     return fread(ptr, size, count, stream) == count ? 0 : -1;
 }
 
-int dib_network_save(FILE *stream, const DibNetwork *net) {
+int net_save(FILE *stream, const Net *net) {
     if (!stream || !net) return -1;
     const uint64_t pool_count = (uint64_t)net->pool_count;
     const uint64_t trajectory_length = (uint64_t)net->trajectory_length;
@@ -378,7 +369,7 @@ int dib_network_save(FILE *stream, const DibNetwork *net) {
     return 0;
 }
 
-int dib_network_load(FILE *stream, DibNetwork **out, int n_features) {
+int net_load(FILE *stream, Net **out, int n_features) {
     if (!stream || !out) return -1;
     *out = NULL;
     int stored_features = 0, stored_coefficients = 0, stored_map_size = 0;
@@ -404,12 +395,10 @@ int dib_network_load(FILE *stream, DibNetwork **out, int n_features) {
         !isfinite(m_corrector) || !isfinite(r_corrector) ||
         m_corrector <= 0.0 || m_corrector > 1.0 || r_corrector <= 0.0 || r_corrector > 1.0) return -1;
     n_features = stored_features;
-    DibNetwork *net = NULL;
-    Pcg32 dummy;
-    pcg32_seed(&dummy, 1U, 1U);
-    if (dib_network_create(&net, n_features, &dummy)) return -1;
+    Net *net = net_alloc(n_features);
+    if (!net) return -1;
     if (net->n_coefficients != stored_coefficients) {
-        dib_network_destroy(net);
+        net_destroy(net);
         return -1;
     }
     net->map_size = stored_map_size;
@@ -421,7 +410,7 @@ int dib_network_load(FILE *stream, DibNetwork **out, int n_features) {
     net->trajectory_length = (size_t)trajectory_length;
     net->write_position = (size_t)write_position;
     if (net->pool_count && pool_reserve(net, net->pool_count)) {
-        dib_network_destroy(net);
+        net_destroy(net);
         return -1;
     }
     if (read_block(stream, net->coefficients, sizeof(double), (size_t)net->n_coefficients) ||
@@ -429,25 +418,25 @@ int dib_network_load(FILE *stream, DibNetwork **out, int n_features) {
         read_block(stream, net->moment2, sizeof(double), (size_t)net->n_coefficients) ||
         read_block(stream, net->pool_features, sizeof(double), net->pool_count * (size_t)net->n_features) ||
         read_block(stream, net->pool_targets, sizeof(double), net->pool_count)) {
-        dib_network_destroy(net);
+        net_destroy(net);
         return -1;
     }
     for (int i = 0; i < net->n_coefficients; ++i) {
         if (!isfinite(net->coefficients[i]) || !isfinite(net->moment1[i]) || !isfinite(net->moment2[i])) {
-            dib_network_destroy(net);
+            net_destroy(net);
             return -1;
         }
     }
     const size_t feature_values = net->pool_count * (size_t)net->n_features;
     for (size_t i = 0; i < feature_values; ++i) {
         if (!isfinite(net->pool_features[i])) {
-            dib_network_destroy(net);
+            net_destroy(net);
             return -1;
         }
     }
     for (size_t i = 0; i < net->pool_count; ++i) {
         if (!isfinite(net->pool_targets[i])) {
-            dib_network_destroy(net);
+            net_destroy(net);
             return -1;
         }
     }
@@ -455,7 +444,6 @@ int dib_network_load(FILE *stream, DibNetwork **out, int n_features) {
     return 0;
 }
 
-/* Called by the checkpoint loader once dimensions and settings are known. */
-int dib_network_configure_map(DibNetwork *net, const Settings *settings) {
+int net_configure_map(Net *net, const Settings *settings) {
     return build_feature_map(net, settings);
 }

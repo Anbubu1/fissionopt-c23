@@ -80,7 +80,7 @@ typedef struct {
     const Settings *settings;
 } Evaluator;
 
-typedef struct DibNetwork DibNetwork;
+typedef struct Net Net;
 
 typedef struct {
     const Settings *settings;
@@ -94,7 +94,7 @@ typedef struct {
     Sample parent, best;
     Sample children[FISSION_N_CHILDREN];
     Pcg32 rng;
-    DibNetwork *net;
+    Net *net;
     bool inference_failed;
     bool best_changed;
     double loss_history[FISSION_LOSS_HISTORY];
@@ -127,19 +127,19 @@ void opt_destroy(Opt *opt);
 int opt_step(Opt *opt, double *loss_out);
 const char *tile_name(int tile);
 
-/* The neural network backend uses dibnn's term-by-term feed-forward model. */
-int dib_network_create(DibNetwork **out, int n_features, Pcg32 *rng);
-int dib_network_configure_map(DibNetwork *net, const Settings *settings);
-void dib_network_destroy(DibNetwork *net);
-int dib_network_infer(DibNetwork *net, const Sample *sample, const Settings *settings, double *prediction);
-int dib_network_train(DibNetwork *net, Pcg32 *rng, double *loss_out);
-int dib_network_append_trajectory(DibNetwork *net, const Sample *sample, const Settings *settings);
-void dib_network_new_trajectory(DibNetwork *net);
-int dib_network_finish_trajectory(DibNetwork *net, double target);
-size_t dib_network_trajectory_length(const DibNetwork *net);
-size_t dib_network_feature_count(const DibNetwork *net);
-int dib_network_save(FILE *stream, const DibNetwork *net);
-int dib_network_load(FILE *stream, DibNetwork **out, int n_features);
+/* Built-in 3-layer MLP (features -> 128 -> 64 -> 1) with analytic backpropagation. */
+int net_create(Net **out, int n_features, Pcg32 *rng);
+int net_configure_map(Net *net, const Settings *settings);
+void net_destroy(Net *net);
+int net_infer(Net *net, const Sample *sample, const Settings *settings, double *prediction);
+int net_train(Net *net, Pcg32 *rng, double *loss_out);
+int net_append_trajectory(Net *net, const Sample *sample, const Settings *settings);
+void net_new_trajectory(Net *net);
+int net_finish_trajectory(Net *net, double target);
+size_t net_trajectory_length(const Net *net);
+size_t net_feature_count(const Net *net);
+int net_save(FILE *stream, const Net *net);
+int net_load(FILE *stream, Net **out, int n_features);
 
 /* INI and checkpoint interfaces. */
 int load_ini_file(const char *path, Settings *settings, char *error, size_t error_size);

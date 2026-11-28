@@ -2,7 +2,6 @@
 
 #include "ini.h"
 
-#include <ctype.h>
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
@@ -148,7 +147,7 @@ void print_ini_template(FILE *stream) {
         "sym_x = true\n"
         "sym_y = true\n"
         "sym_z = true\n"
-        "; Enable the dibnn-guided reinforcement-learning stage. This retains a\n"
+        "; Enable the neural-network-guided reinforcement-learning stage. This retains a\n"
         "; replay pool (up to one million feature vectors); use --oom to cap RSS.\n"
         "use_neural_net = true\n\n"
         "[limits]\n"

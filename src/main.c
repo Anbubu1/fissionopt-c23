@@ -52,7 +52,8 @@ static void print_help(FILE *stream) {
         "                            best design. N is a finite positive float.\n\n"
         "Output:\n"
         "  Progress and diagnostics are written to stderr. When the run stops, one\n"
-        "  JSON object describing the best reactor design is written to stdout.\n"
+        "  layer-by-layer reactor preview and legend are written to stderr, while\n"
+        "  one JSON object describing the best design is written to stdout.\n"
         "  SIGINT and SIGTERM request a safe-boundary checkpoint and final output.\n\n"
         "Examples:\n"
         "  fissionopt --ini reactor.ini --timeout 3600\n"
@@ -189,26 +190,67 @@ static double current_rss_mib(void) {
     return 0.0;
 }
 
-static int emit_best_json(const Opt *opt, const Settings *s) {
-    const Evaluation *v = &opt->best.value;
-    if (printf("{\n  \"algorithm\": \"pre-overhaul\",\n  \"steps\": %" PRIu64 ",\n  \"episode\": %d,\n  \"stage\": %d,\n  \"iteration\": %d,\n  \"dimensions\": [%d, %d, %d],\n  \"metrics\": {\n    \"power\": %.17g,\n    \"heat\": %.17g,\n    \"cooling\": %.17g,\n    \"net_heat\": %.17g,\n    \"duty_cycle\": %.17g,\n    \"average_power\": %.17g,\n    \"average_breeding\": %.17g,\n    \"efficiency\": %.17g\n  },\n  \"blocks\": [\n",
-        opt->total_steps, opt->n_episode, opt->n_stage, opt->n_iteration,
-        s->size_x, s->size_y, s->size_z, v->power, v->heat, v->cooling,
-        v->net_heat, v->duty_cycle, v->avg_power, v->avg_breed, v->efficiency) < 0) return -1;
-    bool first = true;
+static const char *const preview_codes[TILE_AIR + 1] = {
+    "Wt", "Rs", "Qz", "Au", "Gs", "Lp", "Dm", "He", "Ed", "Ct",
+    "Fe", "Em", "Cu", "Sn", "Mg",
+    "WT", "RS", "QZ", "AU", "GS", "LP", "DM", "HE", "ED", "CT",
+    "FE", "EM", "CU", "SN", "MG",
+    "##", "[]", ".."
+};
+
+static const char *const preview_names[TILE_AIR + 1] = {
+    "Water cooler", "Redstone cooler", "Quartz cooler", "Gold cooler",
+    "Glowstone cooler", "Lapis cooler", "Diamond cooler", "Helium cooler",
+    "Enderium cooler", "Cryotheum cooler", "Iron cooler", "Emerald cooler",
+    "Copper cooler", "Tin cooler", "Magnesium cooler",
+    "Active water cooler", "Active redstone cooler", "Active quartz cooler",
+    "Active gold cooler", "Active glowstone cooler", "Active lapis cooler",
+    "Active diamond cooler", "Active helium cooler", "Active enderium cooler",
+    "Active cryotheum cooler", "Active iron cooler", "Active emerald cooler",
+    "Active copper cooler", "Active tin cooler", "Active magnesium cooler",
+    "Fuel cell", "Moderator", "Air / empty"
+};
+
+static int emit_best_preview(const Opt *opt, const Settings *s) {
+    size_t counts[TILE_AIR + 1] = {0};
+
     for (int x = 0; x < s->size_x; ++x) {
         for (int y = 0; y < s->size_y; ++y) {
             for (int z = 0; z < s->size_z; ++z) {
                 const int tile = opt->best.state[state_index(s, x, y, z)];
-                if (tile == TILE_AIR) continue;
-                if (printf("    %s{\"x\": %d, \"y\": %d, \"z\": %d, \"tile\": \"%s\"}",
-                    first ? "" : ",\n", x, y, z, tile_name(tile)) < 0) return -1;
-                first = false;
+                if (tile < 0 || tile > TILE_AIR) return -1;
+                ++counts[tile];
             }
         }
     }
-    if (printf("\n  ]\n}\n") < 0) return -1;
-    return fflush(stdout) ? -1 : 0;
+
+    if (fprintf(stderr,
+            "Best reactor layout — interior %d × %d × %d\n"
+            "Each section is one x-layer; rows run along y and columns along z.\n"
+            "The outer casing is not shown; only interior blocks are optimized.\n\n",
+            s->size_x, s->size_y, s->size_z) < 0) return -1;
+
+    for (int x = 0; x < s->size_x; ++x) {
+        if (fprintf(stderr, "Layer %d (y=%d)\n", x + 1, x) < 0) return -1;
+        for (int y = 0; y < s->size_y; ++y) {
+            if (fputs("  ", stderr) == EOF) return -1;
+            for (int z = 0; z < s->size_z; ++z) {
+                const int tile = opt->best.state[state_index(s, x, y, z)];
+                if (fprintf(stderr, "%s%s", preview_codes[tile],
+                        z + 1 < s->size_z ? " " : "") < 0) return -1;
+            }
+            if (fputc('\n', stderr) == EOF) return -1;
+        }
+        if (fputc('\n', stderr) == EOF) return -1;
+    }
+
+    if (fputs("Legend (two-character code; count in the interior)\n", stderr) == EOF) return -1;
+    for (int tile = 0; tile <= TILE_AIR; ++tile) {
+        if (tile != TILE_AIR && counts[tile] == 0U) continue;
+        if (fprintf(stderr, "  %s  %-24s ×%zu\n",
+                preview_codes[tile], preview_names[tile], counts[tile]) < 0) return -1;
+    }
+    return fflush(stderr) ? -1 : 0;
 }
 
 static void install_signal_handlers(void) {
@@ -244,7 +286,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         if (opt_init(&opt, &settings, DEFAULT_SEED)) {
-            (void)fputs("error: failed to initialize optimizer or dibnn network\n", stderr);
+            (void)fputs("error: failed to initialize optimizer or neural network\n", stderr);
             return 1;
         }
     }
@@ -260,10 +302,8 @@ int main(int argc, char **argv) {
         cli.continue_path ? "resumed" : "started", settings.size_x, settings.size_y, settings.size_z,
         settings.use_neural_net ? "enabled" : "disabled", cli.state_path);
 
-    /* Signals received during initialization are handled at this safe boundary. */
     if (stop_signal == SIGINT) stop_reason = "SIGINT";
     else if (stop_signal == SIGTERM) stop_reason = "SIGTERM";
-    /* Honour a very low cap immediately after initialization, before the first step. */
     else if (cli.oom_set && current_rss_mib() >= cli.oom_mib) stop_reason = "OOM limit";
 
     while (!stop_reason) {
@@ -274,38 +314,47 @@ int main(int argc, char **argv) {
         }
         const double now = monotonic_seconds();
         const double rss_mib = current_rss_mib();
-        if (stop_signal) {
+
+        if (stop_signal)
             stop_reason = stop_signal == SIGINT ? "SIGINT" : "SIGTERM";
-        } else if (cli.timeout_set && now - start >= cli.timeout_seconds) {
+        else if (cli.timeout_set && now - start >= cli.timeout_seconds)
             stop_reason = "timeout";
-        } else if (cli.oom_set && rss_mib >= cli.oom_mib) {
+        else if (cli.oom_set && rss_mib >= cli.oom_mib)
             stop_reason = "OOM limit";
-        }
+
         if (now - last_report >= 5.0 || opt.total_steps - last_report_steps >= 100000U) {
-            if (isfinite(last_loss)) {
+            if (isfinite(last_loss))
                 (void)fprintf(stderr, "progress: step=%" PRIu64 " episode=%d stage=%d iteration=%d rss=%.1f MiB loss=%.9g\n",
                     opt.total_steps, opt.n_episode, opt.n_stage, opt.n_iteration, rss_mib, last_loss);
-            } else {
+            else
                 (void)fprintf(stderr, "progress: step=%" PRIu64 " episode=%d stage=%d iteration=%d rss=%.1f MiB\n",
                     opt.total_steps, opt.n_episode, opt.n_stage, opt.n_iteration, rss_mib);
-            }
+
             last_report = now;
             last_report_steps = opt.total_steps;
         }
     }
 
-    (void)fprintf(stderr, "fissionopt: stopping (%s), step=%" PRIu64 ", rss=%.1f MiB\n",
+    (void)fprintf(stderr, "\nfissionopt: stopping (%s), step=%" PRIu64 ", rss=%.1f MiB\n",
         stop_reason ? stop_reason : "requested", opt.total_steps, current_rss_mib());
+
     if (checkpoint_save(cli.state_path, &opt, &settings, error, sizeof(error))) {
         (void)fprintf(stderr, "error: checkpoint failed: %s\n", error);
         exit_status = 1;
-    } else {
+    } else
         (void)fprintf(stderr, "fissionopt: checkpoint saved to %s\n", cli.state_path);
-    }
-    if (emit_best_json(&opt, &settings)) {
-        (void)fputs("error: failed to write JSON result to stdout\n", stderr);
+
+    if (emit_best_preview(&opt, &settings)) {
+        (void)fputs("error: failed to write reactor preview to stderr\n", stderr);
         exit_status = 1;
     }
+
+    const Evaluation *eval = &opt.best.value;
+    (void)fprintf(stderr, "\nalgorithm: pre-overhaul\nsteps: %"PRIu64"\nepisode: %d\nstage: %d\niteration: %d\ndimensions: [%d, %d, %d]\nmetrics:\n - power: %.10g\n - heat: %.10g\n - cooling: %.10g\n - net_heat: %.10g\n - duty_cycle: %.10g\n - average_power: %.10g\n - average_breeding: %.10g\n - efficiency: %.10g%%\n",
+            opt.total_steps, opt.n_episode, opt.n_stage, opt.n_iteration,
+            settings.size_x, settings.size_y, settings.size_z, eval->power, eval->heat, eval->cooling,
+            eval->net_heat, eval->duty_cycle, eval->avg_power, eval->avg_breed, eval->efficiency * 100.0);
+
     opt_destroy(&opt);
     return exit_status;
 }

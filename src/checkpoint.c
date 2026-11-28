@@ -8,7 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define CHECKPOINT_VERSION 3U
+#define CHECKPOINT_VERSION 4U
 
 static const unsigned char checkpoint_magic[8] = {'F','I','S','S','I','O','N','\0'};
 
@@ -121,7 +121,7 @@ int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, 
         write_exact(f, opt->best.limit, sizeof(opt->best.limit)) ||
         write_exact(f, opt->best.state, volume * sizeof(*opt->best.state)) ||
         write_exact(f, &best_metrics, sizeof(best_metrics))) status = -1;
-    if (!status && has_net && dib_network_save(f, opt->net)) status = -1;
+    if (!status && has_net && net_save(f, opt->net)) status = -1;
     if (!status && fflush(f)) status = -1;
     if (!status && fsync(fileno(f))) status = -1;
     if (fclose(f)) status = -1;
@@ -138,16 +138,24 @@ int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, 
 
 static bool sample_limits_match(const Sample *sample, const Settings *settings, size_t volume) {
     int64_t expected[TILE_COUNT];
-    for (int tile = 0; tile < TILE_COUNT; ++tile) expected[tile] = settings->limit[tile];
+
+    for (int tile = 0; tile < TILE_COUNT; ++tile)
+        expected[tile] = settings->limit[tile];
+
     for (size_t i = 0; i < volume; ++i) {
         const int tile = sample->state[i];
+
+        if (tile == TILE_AIR) continue;
+
         if (tile < 0 || tile >= TILE_COUNT) return false;
         --expected[tile];
     }
+
     for (int tile = 0; tile < TILE_COUNT; ++tile) {
         if (expected[tile] < INT32_MIN || expected[tile] > INT32_MAX ||
             sample->limit[tile] != (int)expected[tile]) return false;
     }
+
     return true;
 }
 
@@ -282,11 +290,11 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         }
     }
     if (has_net) {
-        const int expected_features = (int)dib_network_feature_count(opt->net);
-        dib_network_destroy(opt->net);
+        const int expected_features = (int)net_feature_count(opt->net);
+        net_destroy(opt->net);
         opt->net = NULL;
-        if (dib_network_load(f, &opt->net, expected_features) || dib_network_configure_map(opt->net, settings)) {
-            if (error && error_size) (void)snprintf(error, error_size, "cannot restore dibnn model or feature map from checkpoint '%s'", path);
+        if (net_load(f, &opt->net, expected_features) || net_configure_map(opt->net, settings)) {
+            if (error && error_size) (void)snprintf(error, error_size, "cannot restore neural network model or feature map from checkpoint '%s'", path);
             opt_destroy(opt);
             goto done;
         }

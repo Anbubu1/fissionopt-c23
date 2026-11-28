@@ -25,7 +25,7 @@ static double raw_fitness(const Opt *opt, const Evaluation *x) {
 static double current_fitness(Opt *opt, const Sample *x) {
     if (opt->n_stage == -1) {
         double prediction = 0.0;
-        if (dib_network_infer(opt->net, x, opt->settings, &prediction) == 0) return prediction;
+        if (net_infer(opt->net, x, opt->settings, &prediction) == 0) return prediction;
         return 0.0;
     }
     if (opt->n_stage == -2) return 0.0;
@@ -133,9 +133,9 @@ int opt_init(Opt *opt, const Settings *settings, uint64_t seed) {
         int n_mapped = 1;
         for (int i = 0; i < TILE_COUNT; ++i) if (settings->limit[i] != 0) ++n_mapped;
         n_features = n_mapped * 2 - 1 + 5;
-        if (dib_network_create(&opt->net, n_features, &opt->rng)) goto fail;
-        if (dib_network_configure_map(opt->net, settings)) goto fail;
-        if (dib_network_append_trajectory(opt->net, &opt->parent, settings)) goto fail;
+        if (net_create(&opt->net, n_features, &opt->rng)) goto fail;
+        if (net_configure_map(opt->net, settings)) goto fail;
+        if (net_append_trajectory(opt->net, &opt->parent, settings)) goto fail;
     }
     opt->parent_fitness = current_fitness(opt, &opt->parent);
     for (size_t i = 0; i < volume; ++i) opt->best.state[i] = TILE_AIR;
@@ -148,7 +148,7 @@ fail:
 
 void opt_destroy(Opt *opt) {
     if (!opt) return;
-    dib_network_destroy(opt->net);
+    net_destroy(opt->net);
     for (int i = 0; i < FISSION_N_CHILDREN; ++i) sample_destroy(&opt->children[i]);
     sample_destroy(&opt->parent);
     sample_destroy(&opt->best);
@@ -166,12 +166,12 @@ int opt_step(Opt *opt, double *loss_out) {
         if (!opt->n_iteration) {
             opt->n_stage = -1;
             double prediction = 0.0;
-            if (dib_network_infer(opt->net, &opt->parent, s, &prediction) != 0) return -1;
+            if (net_infer(opt->net, &opt->parent, s, &prediction) != 0) return -1;
             opt->parent_fitness = prediction;
             opt->inference_failed = true;
         } else {
             double loss = NAN;
-            if (dib_network_train(opt->net, &opt->rng, &loss)) return -1;
+            if (net_train(opt->net, &opt->rng, &loss)) return -1;
             opt->loss_history[opt->loss_pos] = loss;
             opt->loss_pos = (opt->loss_pos + 1U) % FISSION_LOSS_HISTORY;
             if (opt->loss_count < FISSION_LOSS_HISTORY) ++opt->loss_count;
@@ -189,15 +189,15 @@ int opt_step(Opt *opt, double *loss_out) {
             opt->n_stage = 0;
             ++opt->n_episode;
             if (opt->inference_failed && restart(opt)) return -1;
-            dib_network_new_trajectory(opt->net);
-            if (dib_network_append_trajectory(opt->net, &opt->parent, s)) return -1;
+            net_new_trajectory(opt->net);
+            if (net_append_trajectory(opt->net, &opt->parent, s)) return -1;
         } else if (feasible(opt, &opt->parent.value) || opt->infeasibility_penalty > 1e8) {
             opt->infeasibility_penalty = 0.0;
             if (opt->net) {
                 opt->n_stage = -2;
                 const double target = feasible(opt, &opt->parent.value) ? raw_fitness(opt, &opt->parent.value) : 0.0;
-                if (dib_network_finish_trajectory(opt->net, target)) return -1;
-                opt->n_iteration = (int)((dib_network_trajectory_length(opt->net) * FISSION_N_EPOCH + FISSION_N_MINIBATCH - 1U) / FISSION_N_MINIBATCH);
+                if (net_finish_trajectory(opt->net, target)) return -1;
+                opt->n_iteration = (int)((net_trajectory_length(opt->net) * FISSION_N_EPOCH + FISSION_N_MINIBATCH - 1U) / FISSION_N_MINIBATCH);
                 ++opt->total_steps;
                 return 0;
             }
@@ -253,7 +253,7 @@ int opt_step(Opt *opt, double *loss_out) {
         Evaluation value_tmp = opt->parent.value;
         opt->parent.value = child->value;
         child->value = value_tmp;
-        if (opt->net && opt->n_stage != -1 && dib_network_append_trajectory(opt->net, &opt->parent, s)) return -1;
+        if (opt->net && opt->n_stage != -1 && net_append_trajectory(opt->net, &opt->parent, s)) return -1;
     }
     ++opt->n_converge;
     ++opt->n_iteration;

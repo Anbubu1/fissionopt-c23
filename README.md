@@ -5,21 +5,16 @@ FissionOpt searches for reactor layouts for the **pre-overhaul NuclearCraft** ru
 ## Dependencies
 
 - A C23 compiler and Make
-- GNU Scientific Library (GSL) development files
-- [dibnn](https://git.code.sf.net/p/dibnn/code), the Drop In the Bucket Neural Networks C library
 - [inih](https://github.com/benhoyt/inih), the INI parser
 
-Install GSL using the system package manager. Then fetch the source dependencies into sibling directories (the defaults used by the Makefile):
+Fetch inih into `deps/inih` (the default used by the Makefile) and build:
 
 ```sh
-git clone https://git.code.sf.net/p/dibnn/code ../dibnn
-git clone https://github.com/benhoyt/inih ../inih
+git clone https://github.com/benhoyt/inih deps/inih
 make
 ```
 
-Or run `make deps` to clone both repositories automatically. Override `DIBNN_DIR` and `INI_DIR` when they are located elsewhere. The Makefile builds dibnn's `libdibnn.a` from its `src/Makefile`; GSL include and library paths are detected with `pkg-config` by default.
-
-`dibnn` is distributed under GPL-3.0. Check that license and its implications for your intended distribution when linking it into a release of FissionOpt.
+Or run `make deps` to clone it automatically. Override `INI_DIR` when it is located elsewhere. The neural network is built into FissionOpt (a 3-layer MLP trained with analytic backpropagation and Adam), so no other libraries are required.
 
 ## Usage
 
@@ -32,11 +27,11 @@ Or run `make deps` to clone both repositories automatically. Override `DIBNN_DIR
 ./fissionopt --help --timeout
 ```
 
-The optimizer runs until interrupted or until a configured stop condition is reached. Progress and diagnostics go to stderr. At a stop boundary, FissionOpt writes a checkpoint and emits the best design as JSON on stdout. SIGINT and SIGTERM only set a signal flag; the checkpoint is written by the main loop after the current optimizer step has completed.
+The optimizer runs until interrupted or until a configured stop condition is reached. Progress, diagnostics, and a readable layer-by-layer preview of the best reactor (including its two-character block-code legend) go to stderr. At a stop boundary, FissionOpt writes a checkpoint and emits the best design as JSON on stdout, so stdout remains suitable for piping to JSON tools. The preview prints one `x` slice at a time, with `y` as rows and `z` as columns; the outer casing is not included because the optimizer stores the interior layout. SIGINT and SIGTERM only set a signal flag; the checkpoint is written by the main loop after the current optimizer step has completed.
 
-The checkpoint contains the configuration, current and best samples, optimizer counters and penalties, the PRNG state and shuffled coordinate permutation, and (when enabled) dibnn's model coefficients, Adam accumulators, trajectory ring, replay features, and target values. The binary format is versioned but is intended to be resumed by a compatible build of FissionOpt on the same architecture and ABI.
+The checkpoint contains the configuration, current and best samples, optimizer counters and penalties, the PRNG state and shuffled coordinate permutation, and (when enabled) the neural network's coefficients, Adam accumulators, trajectory ring, replay features, and target values. The binary format is versioned but is intended to be resumed by a compatible build of FissionOpt on the same architecture and ABI.
 
-The pre-overhaul replay pool holds up to one million feature vectors. At the maximum 70 features per vector, its feature storage alone can reach about 534 MiB, before target values and network/workspace allocations. Disabling `use_neural_net` avoids this pool and the dibnn model. `--oom` checks resident memory after each optimizer step; it is a soft cap, not an allocator-level limit.
+The pre-overhaul replay pool holds up to one million feature vectors. At the maximum 70 features per vector, its feature storage alone can reach about 534 MiB, before target values and network/workspace allocations. Disabling `use_neural_net` avoids this pool and the network. `--oom` checks resident memory after each optimizer step; it is a soft cap, not an allocator-level limit.
 
 `--timeout N` and `--oom N` are checked after each complete optimizer step. OOM is based on the process resident set size (RSS), read from `/proc/self/statm` on Linux. It is a graceful soft cap: one indivisible optimizer step can temporarily take the process beyond the configured threshold before the next check.
 
@@ -44,7 +39,7 @@ The pre-overhaul replay pool holds up to one million feature vectors. At the max
 
 Run `--ini-template` for a fully commented example. The file has three sections:
 
-- `[core]`: interior dimensions, fuel base power/heat, objective, accessibility and heat-neutral constraints, symmetry, and whether to enable the dibnn-guided reinforcement-learning stage.
+- `[core]`: interior dimensions, fuel base power/heat, objective, accessibility and heat-neutral constraints, symmetry, and whether to enable the neural-network-guided reinforcement-learning stage.
 - `[limits]`: maximum block counts. `-1` means unlimited; `0` prohibits that block. The 15 normal coolers, 15 active variants, fuel cells, and moderators have separate limits.
 - `[cooling]`: cooling rates in H/t for the 15 normal and 15 active cooler variants.
 
