@@ -8,7 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define CHECKPOINT_VERSION 7U
+#define CHECKPOINT_VERSION 8U
 
 static const unsigned char checkpoint_magic[8] = {'F','I','S','S','I','O','N','\0'};
 
@@ -35,6 +35,9 @@ typedef struct {
     double sa_temperature;
     double sa_initial_temperature;
     uint64_t sa_stagnation;
+    uint64_t sa_window_steps;
+    uint64_t sa_window_accepted;
+    double sa_operator_weights[FISSION_SA_OPERATORS];
     uint64_t total_evaluations;
     uint64_t rng_state;
     uint64_t rng_inc;
@@ -102,6 +105,10 @@ int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, 
     meta.sa_temperature = opt->sa_temperature;
     meta.sa_initial_temperature = opt->sa_initial_temperature;
     meta.sa_stagnation = opt->sa_stagnation;
+    meta.sa_window_steps = opt->sa_window_steps;
+    meta.sa_window_accepted = opt->sa_window_accepted;
+    memcpy(meta.sa_operator_weights, opt->sa_operator_weights,
+        sizeof(meta.sa_operator_weights));
     meta.total_evaluations = opt->total_evaluations;
     meta.rng_state = opt->rng.state;
     meta.rng_inc = opt->rng.inc;
@@ -133,12 +140,17 @@ int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, 
         write_exact(f, &has_net, sizeof(has_net)) ||
         write_exact(f, &allowed_count, sizeof(allowed_count)) ||
         write_exact(f, &population_count, sizeof(population_count)) ||
-        write_exact(f, opt->allowed_coords, opt->allowed_count * sizeof(*opt->allowed_coords)) ||
-        write_exact(f, opt->parent.limit, sizeof(opt->parent.limit)) ||
+        write_exact(f, opt->allowed_coords, opt->allowed_count * sizeof(*opt->allowed_coords)))
+        status = -1;
+    if (!status && opt->heuristic == HEURISTIC_TABU &&
+        (write_exact(f, opt->tabu_tile, opt->tabu_capacity * sizeof(*opt->tabu_tile)) ||
+         write_exact(f, opt->tabu_until, opt->tabu_capacity * sizeof(*opt->tabu_until))))
+        status = -1;
+    if (!status && (write_exact(f, opt->parent.limit, sizeof(opt->parent.limit)) ||
         write_exact(f, opt->parent.state, volume * sizeof(*opt->parent.state)) ||
         write_exact(f, opt->best.limit, sizeof(opt->best.limit)) ||
         write_exact(f, opt->best.state, volume * sizeof(*opt->best.state)) ||
-        write_exact(f, &best_metrics, sizeof(best_metrics))) status = -1;
+        write_exact(f, &best_metrics, sizeof(best_metrics)))) status = -1;
     if (!status) {
         for (size_t i = 0; i < opt->population_count; ++i) {
             if (write_exact(f, opt->population[i].limit, sizeof(opt->population[i].limit)) ||
@@ -217,7 +229,8 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         goto done;
     }
     const bool is_mga = (Heuristic)meta.heuristic == HEURISTIC_MGA;
-    if (has_net > 1U || meta.heuristic > (uint8_t)HEURISTIC_ALNS ||
+    const bool is_tabu = (Heuristic)meta.heuristic == HEURISTIC_TABU;
+    if (has_net > 1U || meta.heuristic > (uint8_t)HEURISTIC_TABU ||
         (bool)has_net != ((Heuristic)meta.heuristic == HEURISTIC_MLP && stored_settings.use_neural_net) ||
         population_count != (is_mga ? FISSION_MGA_POPULATION : 0U) ||
         !isfinite(meta.sa_temperature) || meta.sa_temperature < 0.0 ||
@@ -226,6 +239,7 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
             (Heuristic)meta.heuristic == HEURISTIC_ALNS) &&
             (meta.sa_temperature <= 0.0 || meta.sa_initial_temperature <= 0.0)) ||
         meta.loss_pos >= FISSION_LOSS_HISTORY || meta.loss_count > FISSION_LOSS_HISTORY ||
+        meta.sa_window_steps >= 256U || meta.sa_window_accepted > meta.sa_window_steps ||
         (meta.rng_inc & 1U) == 0U || meta.n_episode < 0 || meta.n_stage < -2 || meta.n_stage > 32 ||
         meta.n_iteration < 0 ||
         ((Heuristic)meta.heuristic == HEURISTIC_MLP &&
@@ -246,6 +260,12 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
     for (size_t i = 0; i < FISSION_ALNS_REPAIR_OPERATORS; ++i) {
         if (!isfinite(meta.alns_repair_weights[i]) || meta.alns_repair_weights[i] <= 0.0) {
             if (error && error_size) (void)snprintf(error, error_size, "checkpoint ALNS repair weights are invalid");
+            goto done;
+        }
+    }
+    for (size_t i = 0; i < FISSION_SA_OPERATORS; ++i) {
+        if (!isfinite(meta.sa_operator_weights[i]) || meta.sa_operator_weights[i] <= 0.0) {
+            if (error && error_size) (void)snprintf(error, error_size, "checkpoint SA neighbourhood weights are invalid");
             goto done;
         }
     }
@@ -272,6 +292,22 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' has an invalid coordinate permutation", path);
         opt_destroy(opt);
         goto done;
+    }
+    if (is_tabu) {
+        if (!opt->tabu_tile || !opt->tabu_until ||
+            read_exact(f, opt->tabu_tile, opt->tabu_capacity * sizeof(*opt->tabu_tile)) ||
+            read_exact(f, opt->tabu_until, opt->tabu_capacity * sizeof(*opt->tabu_until))) {
+            if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' has truncated Tabu Search memory", path);
+            opt_destroy(opt);
+            goto done;
+        }
+        for (size_t i = 0; i < opt->tabu_capacity; ++i) {
+            if (opt->tabu_tile[i] < 0 || opt->tabu_tile[i] > TILE_AIR) {
+                if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' contains an invalid tabu tile", path);
+                opt_destroy(opt);
+                goto done;
+            }
+        }
     }
     const Settings *s = settings;
     const int mx = s->sym_x ? s->size_x / 2 : 0;
@@ -406,6 +442,10 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
     opt->sa_temperature = meta.sa_temperature;
     opt->sa_initial_temperature = meta.sa_initial_temperature;
     opt->sa_stagnation = meta.sa_stagnation;
+    opt->sa_window_steps = meta.sa_window_steps;
+    opt->sa_window_accepted = meta.sa_window_accepted;
+    memcpy(opt->sa_operator_weights, meta.sa_operator_weights,
+        sizeof(opt->sa_operator_weights));
     opt->total_evaluations = meta.total_evaluations;
     opt->rng.state = meta.rng_state;
     opt->rng.inc = meta.rng_inc;

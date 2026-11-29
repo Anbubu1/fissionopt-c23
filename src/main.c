@@ -57,9 +57,9 @@ static void print_help(FILE *stream) {
         "      --oom N              Stop when process RSS reaches N MiB at the next\n"
         "                            completed optimizer step; save state and emit the\n"
         "                            best design. N is a finite positive float.\n"
-        "      --heuristic NAME     Select mlp (default), sa, mga (memetic genetic\n"
-        "                            algorithm), or alns (adaptive large neighbourhood\n"
-        "                            search). The selection is saved in checkpoints.\n"
+        "      --heuristic NAME     Select mlp (default), sa, mga, alns, or tabu\n"
+        "                            (short-term-memory Tabu Search). The selection is\n"
+        "                            saved in checkpoints.\n"
         "      --seed U64           Set the PRNG seed for a new run (default: 5489).\n"
         "      --fuel-type NAME     Override fuel_base_power and fuel_base_heat using\n"
         "                            a named fuel preset. Invalid names list all presets.\n\n"
@@ -92,7 +92,7 @@ static bool print_option_help(FILE *stream, const char *option) {
     } else if (!strcmp(option, "--oom") || !strcmp(option, "oom")) {
         (void)fputs("--oom N\nStop when resident set size reaches N MiB, checked after each completed optimizer step. N must be finite and greater than zero.\n", stream);
     } else if (!strcmp(option, "--heuristic") || !strcmp(option, "heuristic")) {
-        (void)fputs("--heuristic NAME\nSelect mlp, sa, mga (memetic genetic algorithm), or alns (adaptive large neighbourhood search). Defaults to mlp for new runs; a checkpoint restores its saved heuristic.\n", stream);
+        (void)fputs("--heuristic NAME\nSelect mlp, sa, mga (memetic genetic algorithm), alns (adaptive large neighbourhood search), or tabu (short-term-memory Tabu Search). Defaults to mlp for new runs; a checkpoint restores its saved heuristic.\n", stream);
     } else if (!strcmp(option, "--seed") || !strcmp(option, "seed")) {
         (void)fputs("--seed U64\nSet the 64-bit unsigned PRNG seed for a new run. Defaults to 5489; a checkpoint restores its saved random-generator state.\n", stream);
     } else if (!strcmp(option, "--fuel-type") || !strcmp(option, "fuel-type")) {
@@ -131,6 +131,7 @@ static bool parse_heuristic(const char *value, Heuristic *out) {
     else if (!strcasecmp(value, "sa")) *out = HEURISTIC_SA;
     else if (!strcasecmp(value, "mga")) *out = HEURISTIC_MGA;
     else if (!strcasecmp(value, "alns")) *out = HEURISTIC_ALNS;
+    else if (!strcasecmp(value, "tabu")) *out = HEURISTIC_TABU;
     else return false;
     return true;
 }
@@ -178,7 +179,7 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
                 options->state_explicit = true;
             } else if (!strcmp(arg, "--heuristic")) {
                 if (options->heuristic_set || !parse_heuristic(value, &options->heuristic)) {
-                    (void)fprintf(stderr, "error: --heuristic expects mlp, sa, mga, or alns (and may only be specified once); valid heuristics: mlp, sa, mga, alns\n");
+                    (void)fprintf(stderr, "error: --heuristic expects mlp, sa, mga, alns, or tabu (and may only be specified once); valid heuristics: mlp, sa, mga, alns, tabu\n");
                     return -1;
                 }
                 options->heuristic_set = true;

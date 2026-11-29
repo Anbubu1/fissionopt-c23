@@ -49,7 +49,7 @@ The objective is `power`, `breeder`, or `efficiency`. Boolean values accept `tru
 | `--state PATH` | Checkpoint output path. Defaults to `fissionopt.state`, or the `--continue` path when resuming. |
 | `--timeout N` | Stop after N seconds at the next completed optimizer step. |
 | `--oom N` | Stop when RSS reaches N MiB at the next completed optimizer step. |
-| `--heuristic NAME` | Select `mlp` (default), `sa`, `mga`, or `alns`. |
+| `--heuristic NAME` | Select `mlp` (default), `sa`, `mga`, `alns`, or `tabu`. |
 | `--seed U64` | Set the decimal unsigned 64-bit PRNG seed for a new run (default `5489`). |
 | `--fuel-type NAME` | Override INI fuel power/heat using a named preset. |
 
@@ -60,13 +60,14 @@ Only one of `--ini` and `--continue` may be specified. A checkpoint is written w
 `--heuristic` selects the search strategy for a new run:
 
 - `mlp` (default): the existing MLP-guided optimizer. Neural-network guidance is controlled by `use_neural_net` in the INI file.
-- `sa`: simulated annealing, with a temperature initialized from sampled score losses and periodic reheating after stagnation.
-- `mga`: a memetic genetic algorithm. It maintains a population, uses bounded 3-D module crossover across symmetry orbits, selects parents using fitness rank and sampled layout novelty, adapts mutation strength to diversity/stagnation, and locally refines offspring. Inventory repair preferentially trims blocks outside an inherited module.
-- `alns`: adaptive large-neighbourhood search. It selects among random, spatial-region, tile-group, and fuel/moderator-line destroy operators. Repair uses random placement, bounded context-aware greedy placement, or grouped fuel-cell/moderator line reconstruction. Operator weights adapt while retaining exploration, and the acceptance temperature is calibrated from ruin-and-repair moves rather than single-coordinate SA moves.
+- `sa`: simulated annealing, with a temperature initialized from a mixed neighbourhood sample, adaptive operator weights, an acceptance-rate controller, and periodic reheating after stagnation. Its move portfolio includes single-orbit changes, symmetry-aware swaps, local clusters, fuel-cell/moderator lines, and cooler substitutions.
+- `mga`: a memetic genetic algorithm. It maintains a population, uses bounded 3-D module crossover across symmetry orbits, selects parents using fitness rank and sampled layout novelty, adapts mutation strength to diversity/stagnation, and locally refines offspring using the shared structural neighbourhood portfolio. Inventory repair preferentially trims blocks outside an inherited module.
+- `alns`: adaptive large-neighbourhood search. It selects among random, spatial-region, tile-group, fuel/moderator-line, and cooler-cluster destroy operators. Repair uses random placement, bounded context-aware greedy placement, grouped fuel-cell/moderator line reconstruction, or regret-based insertion. Operator weights and the acceptance temperature adapt during the run.
+- `tabu`: short-term-memory Tabu Search. It evaluates a bounded candidate list from the shared structural neighbourhood portfolio, prohibits immediate reversal of changed symmetry-orbit assignments using randomized tabu tenures, and uses an aspiration rule when a tabu move improves the global best. A diversification restart follows prolonged stagnation.
 
-All four heuristics use the same evaluator, objective, symmetry rules, tile limits, and feasibility constraints. Progress and final summaries report complete reactor evaluations as well as optimizer steps; use evaluation counts when comparing strategies because an MLP step can include neural-network training without evaluating another reactor.
+All five heuristics use the same evaluator, objective, symmetry rules, tile limits, and feasibility constraints. Progress and final summaries report complete reactor evaluations as well as optimizer steps; use evaluation counts when comparing strategies because an MLP step can include neural-network training without evaluating another reactor.
 
-The selected heuristic and its search state are stored in checkpoints, including the MGA population and ALNS operator weights. A resumed run restores its saved heuristic and PRNG state; supplying `--heuristic` with `--continue` is allowed only when it matches the checkpoint. `--seed` applies only to new `--ini` runs and is rejected with `--continue`.
+The selected heuristic and its search state are stored in checkpoints, including the MGA population, SA/ALNS operator weights and acceptance controller, and Tabu Search memory. This update advances the checkpoint format to version 8; version 7 checkpoints must be regenerated rather than resumed with this build. A resumed run restores its saved heuristic and PRNG state; supplying `--heuristic` with `--continue` is allowed only when it matches the checkpoint. `--seed` applies only to new `--ini` runs and is rejected with `--continue`.
 
 ## Fuel presets
 
@@ -74,6 +75,6 @@ The selected heuristic and its search state are stored in checkpoints, including
 
 ## Benchmark
 
-Run `make benchmark` to execute MLP, SA, MGA, and ALNS sequentially with the same settings and seed. MGA now uses diversity-aware parent selection, spatial-module crossover, adaptive mutation and guided population refresh. ALNS now uses reactor-structure destroy/repair operators, a bounded guided-repair evaluation budget and move-scale-specific temperature calibration. The configuration in `benchmark.ini` mirrors the INI template, except `goal = efficiency`. Each run uses `--timeout 600 --oom 1024`, starts from a fresh initialization, and writes its own checkpoint and combined output log under `benchmark-results/`. Set `BENCHMARK_SEED` to select a reproducible seed, for example `make benchmark BENCHMARK_SEED=42` (default `5489`).
+Run `make benchmark` to execute MLP, SA, MGA, ALNS, and Tabu Search sequentially with the same settings and seed. Each run uses `--timeout 600 --oom 1024`, starts from a fresh initialization, and writes its own checkpoint and combined output log under `benchmark-results/`. Set `BENCHMARK_SEED` to select a reproducible seed, for example `make benchmark BENCHMARK_SEED=42` (default `5489`).
 
 The benchmark target only runs on the machine invoking Make; it is not part of the build and is not run by `make all`.
