@@ -44,6 +44,18 @@ void settings_defaults(Settings *settings) {
     settings->sym_y = true;
     settings->sym_z = true;
     settings->use_neural_net = true;
+    settings->init_min_occupancy = 0.40;
+    settings->init_max_occupancy = 0.80;
+    settings->init_cooler_weight = 0.55;
+    settings->init_cell_weight = 0.225;
+    settings->init_moderator_weight = 0.225;
+    settings->mga_novelty_weight = 0.20;
+    settings->sa_target_acceptance = 0.28;
+    settings->sa_calibration_samples = 48;
+    settings->sa_acceptance_window = 256;
+    settings->tabu_candidates = 8;
+    settings->tabu_min_tenure = 7;
+    settings->tabu_max_tenure = 19;
 }
 
 int settings_validate(const Settings *s, char *error, size_t error_size) {
@@ -60,6 +72,32 @@ int settings_validate(const Settings *s, char *error, size_t error_size) {
     if (!isfinite(s->fuel_base_power) || s->fuel_base_power <= 0.0) FAIL("fuel_base_power must be finite and greater than zero");
     if (!isfinite(s->fuel_base_heat) || s->fuel_base_heat <= 0.0) FAIL("fuel_base_heat must be finite and greater than zero");
     if (s->goal < GOAL_POWER || s->goal > GOAL_EFFICIENCY) FAIL("goal must be power, breeder, or efficiency");
+    if (!isfinite(s->init_min_occupancy) || !isfinite(s->init_max_occupancy) ||
+        s->init_min_occupancy < 0.0 || s->init_max_occupancy > 1.0 ||
+        s->init_min_occupancy > s->init_max_occupancy)
+        FAIL("heuristics init occupancy must satisfy 0 <= init_min_occupancy <= init_max_occupancy <= 1");
+    if (!isfinite(s->init_cooler_weight) || !isfinite(s->init_cell_weight) ||
+        !isfinite(s->init_moderator_weight) || s->init_cooler_weight < 0.0 ||
+        s->init_cell_weight < 0.0 || s->init_moderator_weight < 0.0 ||
+        !isfinite(s->init_cooler_weight + s->init_cell_weight + s->init_moderator_weight) ||
+        s->init_cooler_weight + s->init_cell_weight + s->init_moderator_weight <= 0.0)
+        FAIL("heuristics initialization weights must be finite, non-negative, and not all zero");
+    if (!isfinite(s->mga_novelty_weight) || s->mga_novelty_weight < 0.0 || s->mga_novelty_weight > 1.0)
+        FAIL("heuristics mga_novelty_weight must be between zero and one");
+    if (!isfinite(s->sa_target_acceptance) || s->sa_target_acceptance <= 0.0 || s->sa_target_acceptance >= 1.0)
+        FAIL("heuristics sa_target_acceptance must be greater than zero and less than one");
+    if (s->sa_calibration_samples < (int)FISSION_SA_OPERATORS ||
+        s->sa_calibration_samples > FISSION_SA_MAX_CALIBRATION_SAMPLES)
+        FAIL("heuristics sa_calibration_samples must be between %u and %d",
+            FISSION_SA_OPERATORS, FISSION_SA_MAX_CALIBRATION_SAMPLES);
+    if (s->sa_acceptance_window < FISSION_SA_MIN_ACCEPTANCE_WINDOW ||
+        s->sa_acceptance_window > FISSION_SA_MAX_ACCEPTANCE_WINDOW)
+        FAIL("heuristics sa_acceptance_window must be between %d and %d",
+            FISSION_SA_MIN_ACCEPTANCE_WINDOW, FISSION_SA_MAX_ACCEPTANCE_WINDOW);
+    if (s->tabu_candidates < 1 || s->tabu_candidates > FISSION_TABU_MAX_CANDIDATES)
+        FAIL("heuristics tabu_candidates must be between 1 and %d", FISSION_TABU_MAX_CANDIDATES);
+    if (s->tabu_min_tenure < 1 || s->tabu_max_tenure < s->tabu_min_tenure || s->tabu_max_tenure > 1024)
+        FAIL("heuristics tabu tenure must satisfy 1 <= tabu_min_tenure <= tabu_max_tenure <= 1024");
     for (int i = 0; i < TILE_COUNT; ++i) {
         if (s->limit[i] < -1) FAIL("limit for tile %s must be -1 (unlimited) or non-negative", tile_name(i));
     }

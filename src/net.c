@@ -128,7 +128,7 @@ static int build_feature_map(Net *net, const Settings *settings) {
         if (settings->limit[i] != 0) expected[i] = map_size++;
     }
     expected[TILE_AIR] = map_size++;
-    const int n_features = map_size * 2 - 1 + 5;
+    const int n_features = map_size * 2 - 1 + 5 + FISSION_NET_SPATIAL_FEATURES;
     if (n_features <= 0 || n_features != net->n_features) return -1;
 
     if (net->map_size != 0) {
@@ -168,6 +168,32 @@ static int make_features(const Net *net, const Sample *sample, const Settings *s
         const int tile = sample->state[i];
         if (tile < 0 || tile > TILE_AIR || net->tile_map[tile] < 0) return -1;
         features[net->tile_map[tile]] += 1.0;
+
+        const int z = (int)(i % (size_t)settings->size_z);
+        const size_t yz = i / (size_t)settings->size_z;
+        const int y = (int)(yz % (size_t)settings->size_y);
+        const int x = (int)(yz / (size_t)settings->size_y);
+        const double rx = settings->size_x > 1
+            ? fabs((2.0 * (double)x - (double)(settings->size_x - 1)) /
+                (double)(settings->size_x - 1)) : 0.0;
+        const double ry = settings->size_y > 1
+            ? fabs((2.0 * (double)y - (double)(settings->size_y - 1)) /
+                (double)(settings->size_y - 1)) : 0.0;
+        const double rz = settings->size_z > 1
+            ? fabs((2.0 * (double)z - (double)(settings->size_z - 1)) /
+                (double)(settings->size_z - 1)) : 0.0;
+        const double radius = fmax(rx, fmax(ry, rz));
+        const size_t shell = radius < (1.0 / 3.0) ? 0U :
+            (radius < (2.0 / 3.0) ? 1U : 2U);
+        size_t family = SIZE_MAX;
+        if (tile == TILE_CELL) family = 0U;
+        else if (tile == TILE_MODERATOR) family = 1U;
+        else if (tile >= 0 && tile < TILE_ACTIVE_BASE) family = 2U;
+        else if (tile >= TILE_ACTIVE_BASE && tile < TILE_CELL) family = 3U;
+        if (family != SIZE_MAX) {
+            const size_t spatial_offset = (size_t)(net->map_size * 2 - 1 + 5);
+            features[spatial_offset + shell * 4U + family] += 1.0;
+        }
     }
     for (size_t i = 0; i < sample->value.invalid_count; ++i) {
         const Coord c = sample->value.invalid_tiles[i];
@@ -185,6 +211,9 @@ static int make_features(const Net *net, const Sample *sample, const Settings *s
     for (size_t i = 0U; i < stats + 3U; ++i) features[i] /= (double)volume;
     features[stats + 3U] = sample->value.duty_cycle;
     features[stats + 4U] = sample->value.efficiency;
+    const size_t spatial = stats + 5U;
+    for (size_t i = 0U; i < FISSION_NET_SPATIAL_FEATURES; ++i)
+        features[spatial + i] /= (double)volume;
     return 0;
 }
 
@@ -388,7 +417,7 @@ int net_load(FILE *stream, Net **out, int n_features) {
         read_block(stream, &write_position, sizeof(write_position), 1U)) return -1;
     if ((n_features > 0 && stored_features != n_features) || stored_features <= 0 ||
         stored_coefficients <= 0 || stored_map_size <= 0 || stored_map_size > TILE_AIR + 1 ||
-        stored_features != stored_map_size * 2 - 1 + 5 ||
+        stored_features != stored_map_size * 2 - 1 + 5 + FISSION_NET_SPATIAL_FEATURES ||
         pool_count > FISSION_N_POOL || trajectory_length > pool_count ||
         write_position >= FISSION_N_POOL ||
         (pool_count < FISSION_N_POOL && write_position != pool_count) ||

@@ -4,7 +4,7 @@ TARGET    := fissionopt
 BUILD_DIR := build
 BENCHMARK_DIR ?= benchmark-results
 BENCHMARK_INI ?= benchmark.ini
-BENCHMARK_SEED ?= 1337
+BENCHMARK_SEED ?= 54321
 
 DEPS_DIR := deps
 INI_DIR  := $(DEPS_DIR)/inih

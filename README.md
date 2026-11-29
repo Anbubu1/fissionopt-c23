@@ -24,17 +24,18 @@ The optimizer runs until interrupted or until a configured stop condition is rea
 
 The checkpoint contains the configuration, current and best samples, optimizer counters and penalties, the PRNG state and shuffled coordinate permutation, and (when enabled) the neural network's coefficients, Adam accumulators, trajectory ring, replay features, and target values. The binary format is versioned but is intended to be resumed by a compatible build of FissionOpt on the same architecture and ABI.
 
-The pre-overhaul replay pool holds up to one million feature vectors. At the maximum 70 features per vector, its feature storage alone can reach about 534 MiB, before target values and network/workspace allocations. Disabling `use_neural_net` avoids this pool and the network. `--oom` checks resident memory after each optimizer step; it is a soft cap, not an allocator-level limit.
+The MLP replay pool holds up to one million feature vectors. At the maximum 82 features per vector, its feature storage alone can reach about 626 MiB, before target values and network/workspace allocations. The feature vector includes block and invalid-block histograms, evaluator statistics, and coarse spatial counts for fuel cells, moderators, normal coolers, and active coolers. Disabling `use_neural_net` avoids this pool and the network. `--oom` checks resident memory after each optimizer step; it is a soft cap, not an allocator-level limit.
 
 `--timeout N` and `--oom N` are checked after each complete optimizer step. OOM is based on the process resident set size (RSS), read from `/proc/self/statm` on Linux. It is a graceful soft cap: one indivisible optimizer step can temporarily take the process beyond the configured threshold before the next check.
 
 ## INI format
 
-Run `--ini-template` for a fully commented example. The file has three sections:
+Run `--ini-template` for a fully commented example. The file has four sections:
 
 - `[core]`: interior dimensions, fuel base power/heat, objective, accessibility and heat-neutral constraints, symmetry, and whether to enable the neural-network-guided reinforcement-learning stage.
 - `[limits]`: maximum block counts. `-1` means unlimited; `0` prohibits that block. The 15 normal coolers, 15 active variants, fuel cells, and moderators have separate limits.
 - `[cooling]`: cooling rates in H/t for the 15 normal and 15 active cooler variants.
+- `[heuristics]`: initialization density and tile-family weights, MGA novelty weight, SA calibration/acceptance settings, and Tabu candidate/tenure settings.
 
 The objective is `power`, `breeder`, or `efficiency`. Boolean values accept `true`/`false`, `yes`/`no`, `on`/`off`, and `1`/`0`.
 
@@ -60,14 +61,16 @@ Only one of `--ini` and `--continue` may be specified. A checkpoint is written w
 `--heuristic` selects the search strategy for a new run:
 
 - `mlp` (default): the existing MLP-guided optimizer. Neural-network guidance is controlled by `use_neural_net` in the INI file.
-- `sa`: simulated annealing, with a temperature initialized from a mixed neighbourhood sample, adaptive operator weights, an acceptance-rate controller, and periodic reheating after stagnation. Its move portfolio includes single-orbit changes, symmetry-aware swaps, local clusters, fuel-cell/moderator lines, and cooler substitutions.
-- `mga`: a memetic genetic algorithm. It maintains a population, uses bounded 3-D module crossover across symmetry orbits, selects parents using fitness rank and sampled layout novelty, adapts mutation strength to diversity/stagnation, and locally refines offspring using the shared structural neighbourhood portfolio. Inventory repair preferentially trims blocks outside an inherited module.
+- `sa`: simulated annealing, with temperature calibrated using a stratified sample of every neighbourhood operator, adaptive operator weights, a configurable acceptance-rate controller, and periodic reheating after stagnation. Its move portfolio includes single-orbit changes, symmetry-aware swaps, local clusters, fuel-cell/moderator lines, cooler substitutions, and cooler relocation.
+- `mga`: a memetic genetic algorithm. It maintains a population, uses bounded 3-D module crossover across symmetry orbits, selects parents using fitness rank and exact symmetry-weighted layout novelty, adapts mutation strength to diversity/stagnation, and locally refines offspring using the shared structural neighbourhood portfolio. Inventory repair preferentially trims blocks outside an inherited module.
 - `alns` (deprecated): retained for legacy checkpoint and explicit-command compatibility, but excluded from the maintained benchmark suite and no longer an optimisation target.
 - `tabu`: short-term-memory Tabu Search. It evaluates a bounded candidate list from the shared structural neighbourhood portfolio, prohibits immediate reversal of changed symmetry-orbit assignments using randomized tabu tenures, and uses an aspiration rule when a tabu move improves the global best. A diversification restart follows prolonged stagnation.
 
-The four maintained heuristics use the same evaluator, objective, symmetry rules, tile limits, and feasibility constraints. Progress and final summaries report complete reactor evaluations as well as optimizer steps; use evaluation counts when comparing strategies because an MLP step can include neural-network training without evaluating another reactor.
+All heuristics use mixed-density initial layouts with independently configurable cooler, fuel-cell, and moderator family weights. Infeasible configurations receive a normalized heat-violation penalty that increases with stagnation; feasible score ties prefer fewer inactive blocks and less excess cooling. MGA diversity is measured over every symmetry orbit and weighted by the number of physical blocks represented by each orbit. The four maintained heuristics use the same evaluator, objective, symmetry rules, tile limits, and feasibility constraints. Progress and final summaries report complete reactor evaluations as well as optimizer steps; use evaluation counts when comparing strategies because an MLP step can include neural-network training without evaluating another reactor.
 
-The selected heuristic and its search state are stored in checkpoints, including the MGA population, SA operator weights and acceptance controller, and Tabu Search memory. Legacy ALNS checkpoints remain readable only where their saved format is otherwise compatible. This update advances the checkpoint format to version 8; version 7 checkpoints must be regenerated rather than resumed with this build. A resumed run restores its saved heuristic and PRNG state; supplying `--heuristic` with `--continue` is allowed only when it matches the checkpoint. `--seed` applies only to new `--ini` runs and is rejected with `--continue`.
+The selected heuristic and its search state are stored in checkpoints, including the MGA population, SA operator weights and acceptance controller, and Tabu Search memory. Legacy ALNS checkpoints remain readable only where their saved format is otherwise compatible. This update advances the checkpoint format to version 9; version 8 and earlier checkpoints must be regenerated rather than resumed with this build. A resumed run restores its saved heuristic, heuristic settings, and PRNG state; supplying `--heuristic` with `--continue` is allowed only when it matches the checkpoint. `--seed` applies only to new `--ini` runs and is rejected with `--continue`.
+
+The `[heuristics]` defaults are: initialization occupancy 0.40–0.80, family weights 0.55/0.225/0.225 (coolers/fuel cells/moderators), MGA novelty weight 0.20, SA target acceptance 0.28 with 48 calibration proposals and a 256-proposal controller window, and Tabu with 8 candidates and tenure 7–19. These are tunable search parameters, not NuclearCraft ruleset or algorithm-version identifiers.
 
 ## Fuel presets
 

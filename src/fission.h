@@ -39,10 +39,14 @@ enum {
 #define FISSION_N_CHILDREN 4
 #define FISSION_LOSS_HISTORY 256
 #define FISSION_MGA_POPULATION 12U
-#define FISSION_SA_OPERATORS 5U
+#define FISSION_SA_OPERATORS 6U
 #define FISSION_ALNS_DESTROY_OPERATORS 5U
 #define FISSION_ALNS_REPAIR_OPERATORS 4U
-#define FISSION_TABU_CANDIDATES 8U
+#define FISSION_SA_MAX_CALIBRATION_SAMPLES 256
+#define FISSION_SA_MIN_ACCEPTANCE_WINDOW 16
+#define FISSION_SA_MAX_ACCEPTANCE_WINDOW 4096
+#define FISSION_TABU_MAX_CANDIDATES 64
+#define FISSION_NET_SPATIAL_FEATURES 12
 
 typedef struct {
     int x, y, z;
@@ -58,6 +62,12 @@ typedef struct {
     int goal;
     bool sym_x, sym_y, sym_z;
     bool use_neural_net;
+    double init_min_occupancy, init_max_occupancy;
+    double init_cooler_weight, init_cell_weight, init_moderator_weight;
+    double mga_novelty_weight;
+    double sa_target_acceptance;
+    int sa_calibration_samples, sa_acceptance_window;
+    int tabu_candidates, tabu_min_tenure, tabu_max_tenure;
 } Settings;
 
 typedef struct {

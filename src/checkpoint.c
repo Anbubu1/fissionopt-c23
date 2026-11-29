@@ -8,7 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define CHECKPOINT_VERSION 8U
+#define CHECKPOINT_VERSION 9U
 
 static const unsigned char checkpoint_magic[8] = {'F','I','S','S','I','O','N','\0'};
 
@@ -239,7 +239,8 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
             (Heuristic)meta.heuristic == HEURISTIC_ALNS) &&
             (meta.sa_temperature <= 0.0 || meta.sa_initial_temperature <= 0.0)) ||
         meta.loss_pos >= FISSION_LOSS_HISTORY || meta.loss_count > FISSION_LOSS_HISTORY ||
-        meta.sa_window_steps >= 256U || meta.sa_window_accepted > meta.sa_window_steps ||
+        meta.sa_window_steps >= (uint64_t)stored_settings.sa_acceptance_window ||
+        meta.sa_window_accepted > meta.sa_window_steps ||
         (meta.rng_inc & 1U) == 0U || meta.n_episode < 0 || meta.n_stage < -2 || meta.n_stage > 32 ||
         meta.n_iteration < 0 ||
         ((Heuristic)meta.heuristic == HEURISTIC_MLP &&
@@ -364,6 +365,11 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         opt_destroy(opt);
         goto done;
     }
+    if (!sample_limits_match(&opt->best, settings, volume)) {
+        if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' has inconsistent best-design block-limit counters", path);
+        opt_destroy(opt);
+        goto done;
+    }
     for (size_t i = 0; i < opt->population_count; ++i) {
         if (read_exact(f, opt->population[i].limit, sizeof(opt->population[i].limit)) ||
             read_exact(f, opt->population[i].state, volume * sizeof(*opt->population[i].state))) {
@@ -414,20 +420,8 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         opt_destroy(opt);
         goto done;
     }
-    /* The optimizer clears invalid cells from the best layout after evaluation;
-       preserve the pre-cleanup metrics used by its best-fitness comparison. */
-    opt->best.value.power_mult = best_metrics.power_mult;
-    opt->best.value.heat_mult = best_metrics.heat_mult;
-    opt->best.value.cooling = best_metrics.cooling;
-    opt->best.value.breed = best_metrics.breed;
-    opt->best.value.heat = best_metrics.heat;
-    opt->best.value.net_heat = best_metrics.net_heat;
-    opt->best.value.duty_cycle = best_metrics.duty_cycle;
-    opt->best.value.avg_mult = best_metrics.avg_mult;
-    opt->best.value.power = best_metrics.power;
-    opt->best.value.avg_power = best_metrics.avg_power;
-    opt->best.value.avg_breed = best_metrics.avg_breed;
-    opt->best.value.efficiency = best_metrics.efficiency;
+    /* Best layouts are cleaned and re-evaluated before being checkpointed;
+       the restored metrics therefore come from the exact stored layout. */
     opt->n_episode = meta.n_episode;
     opt->n_stage = meta.n_stage;
     opt->n_iteration = meta.n_iteration;

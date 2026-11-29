@@ -155,7 +155,33 @@ static int config_handler(void *user, const char *section, const char *name, con
         return 1;
     }
 
-    set_error(ctx, section, name, "unknown section (use core, limits, or cooling)");
+    if (!strcasecmp(section, "heuristics")) {
+        if (!strcasecmp(name, "sa_calibration_samples") ||
+            !strcasecmp(name, "sa_acceptance_window") ||
+            !strcasecmp(name, "tabu_candidates") ||
+            !strcasecmp(name, "tabu_min_tenure") ||
+            !strcasecmp(name, "tabu_max_tenure")) {
+            if (!parse_int(value, &iv)) { set_error(ctx, section, name, "expected an integer"); return 0; }
+            if (!strcasecmp(name, "sa_calibration_samples")) s->sa_calibration_samples = iv;
+            else if (!strcasecmp(name, "sa_acceptance_window")) s->sa_acceptance_window = iv;
+            else if (!strcasecmp(name, "tabu_candidates")) s->tabu_candidates = iv;
+            else if (!strcasecmp(name, "tabu_min_tenure")) s->tabu_min_tenure = iv;
+            else s->tabu_max_tenure = iv;
+            return 1;
+        }
+        if (!parse_double(value, &dv)) { set_error(ctx, section, name, "expected a finite number"); return 0; }
+        if (!strcasecmp(name, "init_min_occupancy")) s->init_min_occupancy = dv;
+        else if (!strcasecmp(name, "init_max_occupancy")) s->init_max_occupancy = dv;
+        else if (!strcasecmp(name, "init_cooler_weight")) s->init_cooler_weight = dv;
+        else if (!strcasecmp(name, "init_cell_weight")) s->init_cell_weight = dv;
+        else if (!strcasecmp(name, "init_moderator_weight")) s->init_moderator_weight = dv;
+        else if (!strcasecmp(name, "mga_novelty_weight")) s->mga_novelty_weight = dv;
+        else if (!strcasecmp(name, "sa_target_acceptance")) s->sa_target_acceptance = dv;
+        else { set_error(ctx, section, name, "unknown heuristic setting"); return 0; }
+        return 1;
+    }
+
+    set_error(ctx, section, name, "unknown section (use core, limits, cooling, or heuristics)");
     return 0;
 }
 
@@ -184,8 +210,26 @@ void print_ini_template(FILE *stream) {
         "sym_y = true\n"
         "sym_z = true\n"
         "; Enable the neural-network-guided reinforcement-learning stage. This retains a\n"
-        "; replay pool (up to one million feature vectors); use --oom to cap RSS.\n"
+        "; replay pool (up to one million vectors, 82 features each); use --oom to cap RSS.\n"
         "use_neural_net = true\n\n"
+        "[heuristics]\n"
+        "; Initial layout density is sampled uniformly between these physical occupancy fractions.\n"
+        "init_min_occupancy = 0.40\n"
+        "init_max_occupancy = 0.80\n"
+        "; Relative tile-family weights used by random initialization.\n"
+        "init_cooler_weight = 0.55\n"
+        "init_cell_weight = 0.225\n"
+        "init_moderator_weight = 0.225\n"
+        "; MGA selection weight assigned to nearest-neighbour novelty (fitness gets the remainder).\n"
+        "mga_novelty_weight = 0.20\n"
+        "; SA proposal calibration and rolling acceptance controller.\n"
+        "sa_target_acceptance = 0.28\n"
+        "sa_calibration_samples = 48\n"
+        "sa_acceptance_window = 256\n"
+        "; Tabu candidate-list size and randomized tenure bounds.\n"
+        "tabu_candidates = 8\n"
+        "tabu_min_tenure = 7\n"
+        "tabu_max_tenure = 19\n\n"
         "[limits]\n"
         "; Maximum counts. -1 means unlimited; 0 prohibits a tile. These are\n"
         "; per-physical-block limits, so symmetry is accounted for automatically.\n"
