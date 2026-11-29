@@ -1,0 +1,561 @@
+diff --git a/Makefile b/Makefile
+index 4d99b4c..1e0fab6 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,4 +1,4 @@
+-OPT       ?= -O3 -march=native -DNDEBUG -fno-math-errno -flto -ffast-math -funroll-loops -fno-semantic-interposition
++OPT       ?= -O3 -march=native -DNDEBUG -fno-math-errno -flto -funroll-loops -fno-semantic-interposition
+ PREFIX    ?= /usr/local
+ TARGET    := fissionopt
+ BUILD_DIR := build
+@@ -46,11 +46,12 @@ clean:
+ 
+ -include $(OBJECTS:.o=.d)
+ 
+-# Runs every heuristic from a clean initialization with identical settings and seed.
++# Runs each maintained heuristic from a clean initialization with identical settings and seed.
+ # Each process stops at the first of the 600-second timeout or 1024 MiB RSS cap.
+ .PHONY: benchmark benchmark-mlp benchmark-sa benchmark-mga benchmark-alns benchmark-tabu
+ 
+-benchmark: benchmark-mlp benchmark-sa benchmark-mga benchmark-alns benchmark-tabu
++# ALNS is retained only as a legacy/manual target; it is excluded from the maintained suite.
++benchmark: benchmark-mlp benchmark-sa benchmark-mga benchmark-tabu
+ 	@echo "All benchmarks complete. Results: $(BENCHMARK_DIR)/*.log"
+ 
+ benchmark-mlp: $(TARGET) $(BENCHMARK_INI)
+@@ -68,6 +69,7 @@ benchmark-mga: $(TARGET) $(BENCHMARK_INI)
+ 	@echo "Benchmarking MGA"
+ 	@./$(TARGET) --ini $(BENCHMARK_INI) --heuristic mga --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/mga.state >$(BENCHMARK_DIR)/mga.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/mga.log; exit $$status; }
+ 
++# Deprecated legacy benchmark; not part of the maintained benchmark suite.
+ benchmark-alns: $(TARGET) $(BENCHMARK_INI)
+ 	@mkdir -p $(BENCHMARK_DIR)
+ 	@echo "Benchmarking ALNS"
+diff --git a/README.md b/README.md
+index b3d2f36..e718ee9 100644
+--- a/README.md
++++ b/README.md
+@@ -49,7 +49,7 @@ The objective is `power`, `breeder`, or `efficiency`. Boolean values accept `tru
+ | `--state PATH` | Checkpoint output path. Defaults to `fissionopt.state`, or the `--continue` path when resuming. |
+ | `--timeout N` | Stop after N seconds at the next completed optimizer step. |
+ | `--oom N` | Stop when RSS reaches N MiB at the next completed optimizer step. |
+-| `--heuristic NAME` | Select `mlp` (default), `sa`, `mga`, `alns`, or `tabu`. |
++| `--heuristic NAME` | Select `mlp` (default), `sa`, `mga`, or `tabu`. `alns` remains available only as a deprecated legacy option. |
+ | `--seed U64` | Set the decimal unsigned 64-bit PRNG seed for a new run (default `5489`). |
+ | `--fuel-type NAME` | Override INI fuel power/heat using a named preset. |
+ 
+@@ -62,12 +62,12 @@ Only one of `--ini` and `--continue` may be specified. A checkpoint is written w
+ - `mlp` (default): the existing MLP-guided optimizer. Neural-network guidance is controlled by `use_neural_net` in the INI file.
+ - `sa`: simulated annealing, with a temperature initialized from a mixed neighbourhood sample, adaptive operator weights, an acceptance-rate controller, and periodic reheating after stagnation. Its move portfolio includes single-orbit changes, symmetry-aware swaps, local clusters, fuel-cell/moderator lines, and cooler substitutions.
+ - `mga`: a memetic genetic algorithm. It maintains a population, uses bounded 3-D module crossover across symmetry orbits, selects parents using fitness rank and sampled layout novelty, adapts mutation strength to diversity/stagnation, and locally refines offspring using the shared structural neighbourhood portfolio. Inventory repair preferentially trims blocks outside an inherited module.
+-- `alns`: adaptive large-neighbourhood search. It selects among random, spatial-region, tile-group, fuel/moderator-line, and cooler-cluster destroy operators. Repair uses random placement, bounded context-aware greedy placement, grouped fuel-cell/moderator line reconstruction, or regret-based insertion. Operator weights and the acceptance temperature adapt during the run.
++- `alns` (deprecated): retained for legacy checkpoint and explicit-command compatibility, but excluded from the maintained benchmark suite and no longer an optimisation target.
+ - `tabu`: short-term-memory Tabu Search. It evaluates a bounded candidate list from the shared structural neighbourhood portfolio, prohibits immediate reversal of changed symmetry-orbit assignments using randomized tabu tenures, and uses an aspiration rule when a tabu move improves the global best. A diversification restart follows prolonged stagnation.
+ 
+-All five heuristics use the same evaluator, objective, symmetry rules, tile limits, and feasibility constraints. Progress and final summaries report complete reactor evaluations as well as optimizer steps; use evaluation counts when comparing strategies because an MLP step can include neural-network training without evaluating another reactor.
++The four maintained heuristics use the same evaluator, objective, symmetry rules, tile limits, and feasibility constraints. Progress and final summaries report complete reactor evaluations as well as optimizer steps; use evaluation counts when comparing strategies because an MLP step can include neural-network training without evaluating another reactor.
+ 
+-The selected heuristic and its search state are stored in checkpoints, including the MGA population, SA/ALNS operator weights and acceptance controller, and Tabu Search memory. This update advances the checkpoint format to version 8; version 7 checkpoints must be regenerated rather than resumed with this build. A resumed run restores its saved heuristic and PRNG state; supplying `--heuristic` with `--continue` is allowed only when it matches the checkpoint. `--seed` applies only to new `--ini` runs and is rejected with `--continue`.
++The selected heuristic and its search state are stored in checkpoints, including the MGA population, SA operator weights and acceptance controller, and Tabu Search memory. Legacy ALNS checkpoints remain readable only where their saved format is otherwise compatible. This update advances the checkpoint format to version 8; version 7 checkpoints must be regenerated rather than resumed with this build. A resumed run restores its saved heuristic and PRNG state; supplying `--heuristic` with `--continue` is allowed only when it matches the checkpoint. `--seed` applies only to new `--ini` runs and is rejected with `--continue`.
+ 
+ ## Fuel presets
+ 
+@@ -75,6 +75,6 @@ The selected heuristic and its search state are stored in checkpoints, including
+ 
+ ## Benchmark
+ 
+-Run `make benchmark` to execute MLP, SA, MGA, ALNS, and Tabu Search sequentially with the same settings and seed. Each run uses `--timeout 600 --oom 1024`, starts from a fresh initialization, and writes its own checkpoint and combined output log under `benchmark-results/`. Set `BENCHMARK_SEED` to select a reproducible seed, for example `make benchmark BENCHMARK_SEED=42` (default `5489`).
++Run `make benchmark` to execute MLP, SA, MGA, and Tabu Search sequentially with the same settings and seed. The deprecated ALNS implementation is excluded; `make benchmark-alns` remains available as an explicit legacy target. Each run uses `--timeout 600 --oom 1024`, starts from a fresh initialization, and writes its own checkpoint and combined output log under `benchmark-results/`. Set `BENCHMARK_SEED` to select a reproducible seed, for example `make benchmark BENCHMARK_SEED=42` (default `5489`).
+ 
+ The benchmark target only runs on the machine invoking Make; it is not part of the build and is not run by `make all`.
+diff --git a/src/fission.c b/src/fission.c
+index 5267fd7..237bf2a 100644
+--- a/src/fission.c
++++ b/src/fission.c
+@@ -120,8 +120,10 @@ int evaluator_init(Evaluator *e, const Settings *s) {
+     e->is_active = calloc(e->volume, sizeof(*e->is_active));
+     e->is_moderator_in_line = calloc(e->volume, sizeof(*e->is_moderator_in_line));
+     e->visited = calloc(e->volume, sizeof(*e->visited));
++    e->is_accessible = calloc(e->volume, sizeof(*e->is_accessible));
+     e->stack = malloc(e->volume * sizeof(*e->stack));
+-    if (!e->mults || !e->rules || !e->is_active || !e->is_moderator_in_line || !e->visited || !e->stack) {
++    if (!e->mults || !e->rules || !e->is_active || !e->is_moderator_in_line ||
++        !e->visited || !e->is_accessible || !e->stack) {
+         evaluator_destroy(e);
+         return -1;
+     }
+@@ -134,6 +136,7 @@ void evaluator_destroy(Evaluator *e) {
+     free(e->is_active);
+     free(e->is_moderator_in_line);
+     free(e->visited);
++    free(e->is_accessible);
+     free(e->stack);
+     memset(e, 0, sizeof(*e));
+ }
+@@ -211,34 +214,64 @@ static int count_casing_neighbors(const Evaluator *e, int x, int y, int z) {
+          + (int)!in_bounds(e, x, y, z + 1);
+ }
+ 
+-/* Iterative equivalent of the original recursive accessibility walk. */
+-static bool check_accessibility(Evaluator *e, int compatible, int sx, int sy, int sz) {
+-    memset(e->visited, 0, e->volume * sizeof(*e->visited));
+-    size_t top = 0U;
+-    const size_t start = state_index(e->settings, sx, sy, sz);
+-    e->visited[start] = 1U;
+-    e->stack[top++] = start;
+-    while (top) {
+-        const size_t i = e->stack[--top];
+-        const int z = (int)(i % (size_t)e->size_z);
+-        const size_t q = i / (size_t)e->size_z;
+-        const int y = (int)(q % (size_t)e->size_y);
+-        const int x = (int)(q / (size_t)e->size_y);
+-        const int dx[6] = {-1, 1, 0, 0, 0, 0};
+-        const int dy[6] = {0, 0, -1, 1, 0, 0};
+-        const int dz[6] = {0, 0, 0, 0, -1, 1};
+-        for (int d = 0; d < 6; ++d) {
+-            const int nx = x + dx[d], ny = y + dy[d], nz = z + dz[d];
+-            if (!in_bounds(e, nx, ny, nz)) return true;
+-            const size_t ni = state_index(e->settings, nx, ny, nz);
+-            if (e->visited[ni]) continue;
+-            const int tile = e->state[ni];
+-            if (!is_air_or_compatible(tile, compatible)) continue;
+-            e->visited[ni] = 1U;
+-            e->stack[top++] = ni;
++/* Compute cooler accessibility once per compatible cooler type. A traversal
++   visits each air/compatible-cooler component once, then marks every cooler in
++   that component when it reaches the exterior. This preserves the per-cooler
++   rule while avoiding one full flood fill per active cooler. */
++static void compute_cooler_accessibility(Evaluator *e) {
++    enum { ACTIVE_COOLER_TYPES = TILE_CELL - TILE_ACTIVE_BASE };
++    static const int dx[6] = {-1, 1, 0, 0, 0, 0};
++    static const int dy[6] = {0, 0, -1, 1, 0, 0};
++    static const int dz[6] = {0, 0, 0, 0, -1, 1};
++    unsigned char present[ACTIVE_COOLER_TYPES] = {0U};
++
++    memset(e->is_accessible, 0, e->volume * sizeof(*e->is_accessible));
++    for (size_t i = 0U; i < e->volume; ++i) {
++        const int tile = e->state[i];
++        if (tile >= TILE_ACTIVE_BASE && tile < TILE_CELL)
++            present[tile - TILE_ACTIVE_BASE] = 1U;
++    }
++
++    for (int type = 0; type < ACTIVE_COOLER_TYPES; ++type) {
++        if (!present[type]) continue;
++        const int compatible = TILE_ACTIVE_BASE + type;
++        memset(e->visited, 0, e->volume * sizeof(*e->visited));
++
++        for (size_t start = 0U; start < e->volume; ++start) {
++            if (e->state[start] != compatible || e->visited[start]) continue;
++
++            size_t head = 0U, tail = 0U;
++            bool reaches_exterior = false;
++            e->visited[start] = 1U;
++            e->stack[tail++] = start;
++            while (head < tail) {
++                const size_t i = e->stack[head++];
++                const int z = (int)(i % (size_t)e->size_z);
++                const size_t q = i / (size_t)e->size_z;
++                const int y = (int)(q % (size_t)e->size_y);
++                const int x = (int)(q / (size_t)e->size_y);
++                for (int d = 0; d < 6; ++d) {
++                    const int nx = x + dx[d], ny = y + dy[d], nz = z + dz[d];
++                    if (!in_bounds(e, nx, ny, nz)) {
++                        reaches_exterior = true;
++                        continue;
++                    }
++                    const size_t ni = state_index(e->settings, nx, ny, nz);
++                    if (e->visited[ni] ||
++                        !is_air_or_compatible(e->state[ni], compatible)) continue;
++                    e->visited[ni] = 1U;
++                    e->stack[tail++] = ni;
++                }
++            }
++
++            if (reaches_exterior) {
++                for (size_t i = 0U; i < tail; ++i) {
++                    const size_t index = e->stack[i];
++                    if (e->state[index] == compatible) e->is_accessible[index] = 1U;
++                }
++            }
+         }
+     }
+-    return false;
+ }
+ 
+ static void evaluation_compute(const Settings *s, Evaluation *v) {
+@@ -262,6 +295,8 @@ int evaluator_run(Evaluator *e, const int *state, Evaluation *v) {
+     memset(e->is_active, 0, e->volume * sizeof(*e->is_active));
+     memset(e->is_moderator_in_line, 0, e->volume * sizeof(*e->is_moderator_in_line));
+     e->state = state;
++    if (e->settings->ensure_active_cooler_accessible)
++        compute_cooler_accessibility(e);
+ 
+     for (int x = 0; x < e->size_x; ++x) {
+         for (int y = 0; y < e->size_y; ++y) {
+@@ -282,7 +317,7 @@ int evaluator_run(Evaluator *e, const int *state, Evaluation *v) {
+                         e->rules[i] = tile;
+                     } else if (tile < TILE_CELL) {
+                         if (e->settings->ensure_active_cooler_accessible &&
+-                            !check_accessibility(e, tile, x, y, z)) e->rules[i] = -1;
++                            !e->is_accessible[i]) e->rules[i] = -1;
+                         else e->rules[i] = tile - TILE_ACTIVE_BASE;
+                     } else {
+                         e->rules[i] = -1;
+diff --git a/src/fission.h b/src/fission.h
+index 9ff697b..e271719 100644
+--- a/src/fission.h
++++ b/src/fission.h
+@@ -88,6 +88,7 @@ typedef struct {
+     unsigned char *is_active;
+     unsigned char *is_moderator_in_line;
+     unsigned char *visited;
++    unsigned char *is_accessible;
+     size_t *stack;
+     const int *state;
+     const Settings *settings;
+diff --git a/src/main.c b/src/main.c
+index 2b7b483..08ad887 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -57,9 +57,9 @@ static void print_help(FILE *stream) {
+         "      --oom N              Stop when process RSS reaches N MiB at the next\n"
+         "                            completed optimizer step; save state and emit the\n"
+         "                            best design. N is a finite positive float.\n"
+-        "      --heuristic NAME     Select mlp (default), sa, mga, alns, or tabu\n"
+-        "                            (short-term-memory Tabu Search). The selection is\n"
+-        "                            saved in checkpoints.\n"
++        "      --heuristic NAME     Select mlp (default), sa, mga, or tabu\n"
++        "                            (short-term-memory Tabu Search). alns remains\n"
++        "                            available only for deprecated legacy compatibility.\n"
+         "      --seed U64           Set the PRNG seed for a new run (default: 5489).\n"
+         "      --fuel-type NAME     Override fuel_base_power and fuel_base_heat using\n"
+         "                            a named fuel preset. Invalid names list all presets.\n\n"
+@@ -70,7 +70,7 @@ static void print_help(FILE *stream) {
+         "Examples:\n"
+         "  fissionopt --ini reactor.ini --timeout 3600\n"
+         "  fissionopt --ini reactor.ini --oom 1024 --state run.state\n"
+-        "  fissionopt --ini reactor.ini --heuristic alns --seed 42\n"
++        "  fissionopt --ini reactor.ini --heuristic tabu --seed 42\n"
+         "  fissionopt --continue run.state --timeout 600\n"
+         "  fissionopt --ini-template > reactor.ini\n",
+         stream);
+@@ -92,7 +92,7 @@ static bool print_option_help(FILE *stream, const char *option) {
+     } else if (!strcmp(option, "--oom") || !strcmp(option, "oom")) {
+         (void)fputs("--oom N\nStop when resident set size reaches N MiB, checked after each completed optimizer step. N must be finite and greater than zero.\n", stream);
+     } else if (!strcmp(option, "--heuristic") || !strcmp(option, "heuristic")) {
+-        (void)fputs("--heuristic NAME\nSelect mlp, sa, mga (memetic genetic algorithm), alns (adaptive large neighbourhood search), or tabu (short-term-memory Tabu Search). Defaults to mlp for new runs; a checkpoint restores its saved heuristic.\n", stream);
++        (void)fputs("--heuristic NAME\nSelect mlp, sa, mga (memetic genetic algorithm), or tabu (short-term-memory Tabu Search). alns is deprecated and retained only for legacy compatibility. Defaults to mlp for new runs; a checkpoint restores its saved heuristic.\n", stream);
+     } else if (!strcmp(option, "--seed") || !strcmp(option, "seed")) {
+         (void)fputs("--seed U64\nSet the 64-bit unsigned PRNG seed for a new run. Defaults to 5489; a checkpoint restores its saved random-generator state.\n", stream);
+     } else if (!strcmp(option, "--fuel-type") || !strcmp(option, "fuel-type")) {
+diff --git a/src/opt.c b/src/opt.c
+index a49296f..e1fd3f1 100644
+--- a/src/opt.c
++++ b/src/opt.c
+@@ -138,17 +138,6 @@ static int restart(Opt *opt) {
+     return randomize_sample(opt, &opt->parent);
+ }
+ 
+-static int mutate_and_evaluate(Opt *opt, Sample *sample, int x, int y, int z) {
+-    const int n_sym = get_n_sym(opt, x, y, z);
+-    const int old_tile = sample->state[state_index(opt->settings, x, y, z)];
+-    if (old_tile != TILE_AIR) sample->limit[old_tile] += n_sym;
+-    const int new_tile = choose_random_allowed_tile(opt, sample, n_sym, true);
+-    if (new_tile < 0) return -1;
+-    if (new_tile != TILE_AIR) sample->limit[new_tile] -= n_sym;
+-    set_tile_with_sym(opt, sample, x, y, z, new_tile);
+-    return evaluate_sample(opt, sample);
+-}
+-
+ static double heuristic_fitness(const Opt *opt, const Sample *sample) {
+     const double score = raw_fitness(opt, &sample->value);
+     if (feasible(opt, &sample->value)) return score;
+@@ -385,7 +374,7 @@ static int mutate_swap_orbits(Opt *opt, Sample *sample) {
+    This provides a controlled escape from layouts that require coordinated
+    changes but would be difficult to traverse one block at a time. */
+ static int mutate_cluster(Opt *opt, Sample *sample) {
+-    enum { MAX_CLUSTER = 6, MAX_ATTEMPTS = 96 };
++    enum { MAX_CLUSTER = 6 };
+     const Coord center = opt->allowed_coords[(size_t)pcg32_bounded(&opt->rng,
+         (uint32_t)opt->allowed_count)];
+     Coord selected[MAX_CLUSTER];
+@@ -393,23 +382,44 @@ static int mutate_cluster(Opt *opt, Sample *sample) {
+     selected[0] = center;
+     const size_t target = 2U + (size_t)pcg32_bounded(&opt->rng, MAX_CLUSTER - 1U);
+ 
+-    for (int attempt = 0; attempt < MAX_ATTEMPTS && selected_count < target; ++attempt) {
+-        const Coord c = opt->allowed_coords[(size_t)pcg32_bounded(&opt->rng,
+-            (uint32_t)opt->allowed_count)];
+-        if (abs(c.x - center.x) > 1 || abs(c.y - center.y) > 1 ||
+-            abs(c.z - center.z) > 1) continue;
+-        bool duplicate = false;
+-        for (size_t i = 0; i < selected_count; ++i) {
+-            if (selected[i].x == c.x && selected[i].y == c.y && selected[i].z == c.z) {
+-                duplicate = true;
+-                break;
++    /* Grow a six-connected cluster instead of sampling an arbitrary set of
++       coordinates from the centre's 3x3x3 box. Reservoir sampling selects
++       uniformly from the current frontier without allocating a candidate list. */
++    while (selected_count < target) {
++        Coord chosen = {0, 0, 0};
++        size_t frontier_count = 0U;
++        for (size_t i = 0U; i < opt->allowed_count; ++i) {
++            const Coord c = opt->allowed_coords[i];
++            bool already_selected = false;
++            for (size_t j = 0U; j < selected_count; ++j) {
++                if (selected[j].x == c.x && selected[j].y == c.y &&
++                    selected[j].z == c.z) {
++                    already_selected = true;
++                    break;
++                }
++            }
++            if (already_selected) continue;
++
++            bool adjacent = false;
++            for (size_t j = 0U; j < selected_count; ++j) {
++                const int distance = abs(c.x - selected[j].x) +
++                    abs(c.y - selected[j].y) + abs(c.z - selected[j].z);
++                if (distance == 1) {
++                    adjacent = true;
++                    break;
++                }
+             }
++            if (!adjacent) continue;
++            ++frontier_count;
++            if ((size_t)pcg32_bounded(&opt->rng, (uint32_t)frontier_count) == 0U)
++                chosen = c;
+         }
+-        if (!duplicate) selected[selected_count++] = c;
++        if (!frontier_count) break;
++        selected[selected_count++] = chosen;
+     }
+ 
+     int changed = 0;
+-    for (size_t i = 0; i < selected_count; ++i)
++    for (size_t i = 0U; i < selected_count; ++i)
+         changed += mutate_coordinate(opt, sample, selected[i]);
+     return changed != 0;
+ }
+@@ -516,8 +526,10 @@ enum {
+     SA_MOVE_COOLER = 4
+ };
+ 
+-static int apply_search_move(Opt *opt, Sample *sample, size_t move) {
++static int apply_search_move(Opt *opt, Sample *sample, size_t move,
++        size_t *executed_move) {
+     int changed = 0;
++    size_t actual_move = move;
+     switch (move) {
+         case SA_MOVE_SINGLE: {
+             const Coord c = opt->allowed_coords[(size_t)pcg32_bounded(&opt->rng,
+@@ -535,7 +547,9 @@ static int apply_search_move(Opt *opt, Sample *sample, size_t move) {
+         const Coord c = opt->allowed_coords[(size_t)pcg32_bounded(&opt->rng,
+             (uint32_t)opt->allowed_count)];
+         changed = mutate_coordinate(opt, sample, c);
++        actual_move = SA_MOVE_SINGLE;
+     }
++    if (executed_move) *executed_move = actual_move;
+     return changed;
+ }
+ 
+@@ -946,27 +960,33 @@ static double mga_population_diversity(const Opt *opt) {
+     return pairs ? total / (double)pairs : 0.0;
+ }
+ 
+-static void mga_selection_scores(const Opt *opt,
++static double mga_selection_scores(const Opt *opt,
+         double scores[FISSION_MGA_POPULATION]) {
+     double fitness[FISSION_MGA_POPULATION];
+     double novelty[FISSION_MGA_POPULATION];
+-    for (size_t i = 0; i < opt->population_count; ++i) {
++    double total_distance = 0.0;
++    size_t pairs = 0U;
++    const double distance_scale = (double)(opt->allowed_count < 32U
++        ? opt->allowed_count : 32U);
++    for (size_t i = 0U; i < opt->population_count; ++i) {
+         fitness[i] = heuristic_fitness(opt, &opt->population[i]);
+         novelty[i] = opt->allowed_count ? 1.0 : 0.0;
+     }
+-    for (size_t i = 0; i < opt->population_count; ++i) {
++    for (size_t i = 0U; i < opt->population_count; ++i) {
+         for (size_t j = i + 1U; j < opt->population_count; ++j) {
+-            const double distance = (double)mga_sampled_distance(opt,
+-                &opt->population[i], &opt->population[j]) /
+-                (double)(opt->allowed_count < 32U ? opt->allowed_count : 32U);
++            const double distance = distance_scale > 0.0
++                ? (double)mga_sampled_distance(opt, &opt->population[i],
++                    &opt->population[j]) / distance_scale : 0.0;
+             if (distance < novelty[i]) novelty[i] = distance;
+             if (distance < novelty[j]) novelty[j] = distance;
++            total_distance += distance;
++            ++pairs;
+         }
+     }
+-    for (size_t i = 0; i < opt->population_count; ++i) {
++    for (size_t i = 0U; i < opt->population_count; ++i) {
+         size_t better_count = 0U;
+         size_t tied_count = 0U;
+-        for (size_t j = 0; j < opt->population_count; ++j) {
++        for (size_t j = 0U; j < opt->population_count; ++j) {
+             if (i == j) continue;
+             if (fitness[j] < fitness[i]) ++better_count;
+             else if (fitness[j] == fitness[i]) ++tied_count;
+@@ -977,6 +997,7 @@ static void mga_selection_scores(const Opt *opt,
+             0.5 * (double)tied_count) / denominator;
+         scores[i] = 0.80 * fitness_rank + 0.20 * novelty[i];
+     }
++    return pairs ? total_distance / (double)pairs : 0.0;
+ }
+ 
+ static size_t mga_tournament(Opt *opt,
+@@ -1070,7 +1091,8 @@ static int calibrate_sa_temperature(Opt *opt) {
+         if (sample_copy(candidate, &opt->parent, opt->settings)) return -1;
+         const size_t move = weighted_choice(opt, opt->sa_operator_weights,
+             FISSION_SA_OPERATORS);
+-        (void)apply_search_move(opt, candidate, move);
++        size_t executed_move = move;
++        if (!apply_search_move(opt, candidate, move, &executed_move)) continue;
+         if (evaluate_sample(opt, candidate)) return -1;
+         const int improved_best = update_best(opt, candidate);
+         if (improved_best < 0) return -1;
+@@ -1287,7 +1309,8 @@ static int opt_step_sa(Opt *opt) {
+         if (sample_copy(candidate, &opt->parent, s)) return -1;
+         const size_t move = weighted_choice(opt, opt->sa_operator_weights,
+             FISSION_SA_OPERATORS);
+-        (void)apply_search_move(opt, candidate, move);
++        size_t executed_move = move;
++        if (!apply_search_move(opt, candidate, move, &executed_move)) continue;
+         if (evaluate_sample(opt, candidate)) return -1;
+ 
+         const int improved_best = update_best(opt, candidate);
+@@ -1314,7 +1337,7 @@ static int opt_step_sa(Opt *opt) {
+         const double reward = improved_best ? 8.0 :
+             (delta > 0.0 ? 3.0 + fmin(2.0, (delta / scale) * 20.0) :
+                 (accept ? 1.0 : 0.10));
+-        update_operator_weight(&opt->sa_operator_weights[move], reward);
++        update_operator_weight(&opt->sa_operator_weights[executed_move], reward);
+ 
+         opt->sa_temperature *= 0.99995;
+         adapt_search_temperature(opt, 0.28);
+@@ -1343,13 +1366,18 @@ static int mga_refine_offspring(Opt *opt, Sample *offspring, bool *improved_glob
+         if (sample_copy(trial, offspring, opt->settings)) return -1;
+         const size_t move = weighted_choice(opt, opt->sa_operator_weights,
+             FISSION_SA_OPERATORS);
+-        (void)apply_search_move(opt, trial, move);
++        size_t executed_move = move;
++        if (!apply_search_move(opt, trial, move, &executed_move)) continue;
+         if (evaluate_sample(opt, trial)) return -1;
+         const int improved = update_best(opt, trial);
+         if (improved < 0) return -1;
+         if (improved) *improved_global = true;
+-        if (heuristic_fitness(opt, trial) > heuristic_fitness(opt, offspring))
+-            swap_samples(offspring, trial);
++        const double before = heuristic_fitness(opt, offspring);
++        const double after = heuristic_fitness(opt, trial);
++        const bool accepted = after > before;
++        if (accepted) swap_samples(offspring, trial);
++        const double reward = improved ? 8.0 : (accepted ? 3.0 : 0.10);
++        update_operator_weight(&opt->sa_operator_weights[executed_move], reward);
+     }
+     return 0;
+ }
+@@ -1371,8 +1399,7 @@ static size_t mga_elite_index(const Opt *opt, double *elite_fitness_out) {
+ static int opt_step_mga(Opt *opt) {
+     Sample *offspring = &opt->children[0];
+     double selection_scores[FISSION_MGA_POPULATION] = {0.0};
+-    mga_selection_scores(opt, selection_scores);
+-    const double diversity_before = mga_population_diversity(opt);
++    const double diversity_before = mga_selection_scores(opt, selection_scores);
+     const size_t parent_a = mga_tournament(opt, selection_scores);
+     size_t parent_b = mga_tournament(opt, selection_scores);
+     if (opt->population_count > 1U) {
+@@ -1391,7 +1418,7 @@ static int opt_step_mga(Opt *opt) {
+     /* Add one coordinated proposal after the ordinary point mutations. */
+     const size_t structural_move = 1U + (size_t)pcg32_bounded(&opt->rng,
+         FISSION_SA_OPERATORS - 1U);
+-    (void)apply_search_move(opt, offspring, structural_move);
++    (void)apply_search_move(opt, offspring, structural_move, NULL);
+     if (evaluate_sample(opt, offspring)) return -1;
+ 
+     bool improved_global = false;
+@@ -1541,11 +1568,21 @@ static int opt_step_tabu(Opt *opt) {
+     bool found_admissible = false;
+     bool found_any = false;
+     bool improved_global = false;
++    size_t candidate_moves[FISSION_SA_OPERATORS];
++    for (size_t i = 0U; i < FISSION_SA_OPERATORS; ++i) candidate_moves[i] = i;
++    for (size_t i = FISSION_SA_OPERATORS; i > 1U; --i) {
++        const size_t j = (size_t)pcg32_bounded(&opt->rng, (uint32_t)i);
++        const size_t tmp = candidate_moves[i - 1U];
++        candidate_moves[i - 1U] = candidate_moves[j];
++        candidate_moves[j] = tmp;
++    }
+ 
+     for (size_t attempt = 0; attempt < FISSION_TABU_CANDIDATES; ++attempt) {
+         if (sample_copy(candidate, &opt->parent, opt->settings)) return -1;
+-        const size_t move = (size_t)pcg32_bounded(&opt->rng, FISSION_SA_OPERATORS);
+-        if (!apply_search_move(opt, candidate, move)) continue;
++        const size_t move = attempt < FISSION_SA_OPERATORS
++            ? candidate_moves[attempt]
++            : (size_t)pcg32_bounded(&opt->rng, FISSION_SA_OPERATORS);
++        if (!apply_search_move(opt, candidate, move, NULL)) continue;
+         if (evaluate_sample(opt, candidate)) return -1;
+ 
+         const int improved = update_best(opt, candidate);
+@@ -1595,7 +1632,11 @@ static int opt_step_tabu(Opt *opt) {
+         const int old_tile = opt->parent.state[index];
+         if (selected->state[index] == old_tile) continue;
+         opt->tabu_tile[i] = old_tile;
+-        const uint64_t tenure = 7U + (uint64_t)pcg32_bounded(&opt->rng, 13U);
++        uint64_t tenure_pressure = opt->sa_stagnation /
++            (opt->allowed_count ? (uint64_t)opt->allowed_count : 1U);
++        if (tenure_pressure > 12U) tenure_pressure = 12U;
++        const uint64_t tenure = 7U + tenure_pressure +
++            (uint64_t)pcg32_bounded(&opt->rng, 13U);
+         opt->tabu_until[i] = opt->total_steps > UINT64_MAX - tenure - 1U
+             ? UINT64_MAX : opt->total_steps + tenure + 1U;
+     }
+@@ -1608,7 +1649,15 @@ static int opt_step_tabu(Opt *opt) {
+     uint64_t restart_interval = (uint64_t)opt->allowed_count * 12U;
+     if (restart_interval < 4096U) restart_interval = 4096U;
+     if (opt->sa_stagnation >= restart_interval) {
+-        if (randomize_sample(opt, &opt->parent)) return -1;
++        size_t diversification_moves = opt->allowed_count / 16U;
++        if (diversification_moves < 4U) diversification_moves = 4U;
++        if (diversification_moves > 24U) diversification_moves = 24U;
++        for (size_t i = 0U; i < diversification_moves; ++i) {
++            const size_t move = weighted_choice(opt, opt->sa_operator_weights,
++                FISSION_SA_OPERATORS);
++            (void)apply_search_move(opt, &opt->parent, move, NULL);
++        }
++        if (evaluate_sample(opt, &opt->parent)) return -1;
+         const int improved = update_best(opt, &opt->parent);
+         if (improved < 0) return -1;
+         opt->parent_fitness = heuristic_fitness(opt, &opt->parent);
+@@ -1784,10 +1833,22 @@ int opt_step(Opt *opt, double *loss_out) {
+     for (int i = 0; i < FISSION_N_CHILDREN; ++i) {
+         Sample *child = &opt->children[i];
+         if (sample_copy(child, &opt->parent, s)) return -1;
+-        const int x = (int)pcg32_bounded(&opt->rng, (uint32_t)s->size_x);
+-        const int y = (int)pcg32_bounded(&opt->rng, (uint32_t)s->size_y);
+-        const int z = (int)pcg32_bounded(&opt->rng, (uint32_t)s->size_z);
+-        if (mutate_and_evaluate(opt, child, x, y, z)) return -1;
++        const double baseline_quality = heuristic_fitness(opt, &opt->parent);
++        size_t executed_move = 0U;
++        int changed = apply_search_move(opt, child,
++            weighted_choice(opt, opt->sa_operator_weights, FISSION_SA_OPERATORS),
++            &executed_move);
++        if (!changed) {
++            const Coord c = opt->allowed_coords[(size_t)pcg32_bounded(&opt->rng,
++                (uint32_t)opt->allowed_count)];
++            changed = mutate_coordinate(opt, child, c);
++            executed_move = SA_MOVE_SINGLE;
++        }
++        if (!changed) continue;
++        if (evaluate_sample(opt, child)) return -1;
++        const double measured_quality = heuristic_fitness(opt, child);
++        update_operator_weight(&opt->sa_operator_weights[executed_move],
++            measured_quality > baseline_quality ? 3.0 : 0.10);
+         const double fitness = current_fitness(opt, child);
+         if (!i || fitness > best_fitness) {
+             best_child = i;
