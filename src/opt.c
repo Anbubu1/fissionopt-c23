@@ -138,17 +138,6 @@ static int restart(Opt *opt) {
     return randomize_sample(opt, &opt->parent);
 }
 
-static int mutate_and_evaluate(Opt *opt, Sample *sample, int x, int y, int z) {
-    const int n_sym = get_n_sym(opt, x, y, z);
-    const int old_tile = sample->state[state_index(opt->settings, x, y, z)];
-    if (old_tile != TILE_AIR) sample->limit[old_tile] += n_sym;
-    const int new_tile = choose_random_allowed_tile(opt, sample, n_sym, true);
-    if (new_tile < 0) return -1;
-    if (new_tile != TILE_AIR) sample->limit[new_tile] -= n_sym;
-    set_tile_with_sym(opt, sample, x, y, z, new_tile);
-    return evaluate_sample(opt, sample);
-}
-
 static double heuristic_fitness(const Opt *opt, const Sample *sample) {
     const double score = raw_fitness(opt, &sample->value);
     if (feasible(opt, &sample->value)) return score;
@@ -385,7 +374,7 @@ static int mutate_swap_orbits(Opt *opt, Sample *sample) {
    This provides a controlled escape from layouts that require coordinated
    changes but would be difficult to traverse one block at a time. */
 static int mutate_cluster(Opt *opt, Sample *sample) {
-    enum { MAX_CLUSTER = 6, MAX_ATTEMPTS = 96 };
+    enum { MAX_CLUSTER = 6 };
     const Coord center = opt->allowed_coords[(size_t)pcg32_bounded(&opt->rng,
         (uint32_t)opt->allowed_count)];
     Coord selected[MAX_CLUSTER];
@@ -393,23 +382,44 @@ static int mutate_cluster(Opt *opt, Sample *sample) {
     selected[0] = center;
     const size_t target = 2U + (size_t)pcg32_bounded(&opt->rng, MAX_CLUSTER - 1U);
 
-    for (int attempt = 0; attempt < MAX_ATTEMPTS && selected_count < target; ++attempt) {
-        const Coord c = opt->allowed_coords[(size_t)pcg32_bounded(&opt->rng,
-            (uint32_t)opt->allowed_count)];
-        if (abs(c.x - center.x) > 1 || abs(c.y - center.y) > 1 ||
-            abs(c.z - center.z) > 1) continue;
-        bool duplicate = false;
-        for (size_t i = 0; i < selected_count; ++i) {
-            if (selected[i].x == c.x && selected[i].y == c.y && selected[i].z == c.z) {
-                duplicate = true;
-                break;
+    /* Grow a six-connected cluster instead of sampling an arbitrary set of
+       coordinates from the centre's 3x3x3 box. Reservoir sampling selects
+       uniformly from the current frontier without allocating a candidate list. */
+    while (selected_count < target) {
+        Coord chosen = {0, 0, 0};
+        size_t frontier_count = 0U;
+        for (size_t i = 0U; i < opt->allowed_count; ++i) {
+            const Coord c = opt->allowed_coords[i];
+            bool already_selected = false;
+            for (size_t j = 0U; j < selected_count; ++j) {
+                if (selected[j].x == c.x && selected[j].y == c.y &&
+                    selected[j].z == c.z) {
+                    already_selected = true;
+                    break;
+                }
             }
+            if (already_selected) continue;
+
+            bool adjacent = false;
+            for (size_t j = 0U; j < selected_count; ++j) {
+                const int distance = abs(c.x - selected[j].x) +
+                    abs(c.y - selected[j].y) + abs(c.z - selected[j].z);
+                if (distance == 1) {
+                    adjacent = true;
+                    break;
+                }
+            }
+            if (!adjacent) continue;
+            ++frontier_count;
+            if ((size_t)pcg32_bounded(&opt->rng, (uint32_t)frontier_count) == 0U)
+                chosen = c;
         }
-        if (!duplicate) selected[selected_count++] = c;
+        if (!frontier_count) break;
+        selected[selected_count++] = chosen;
     }
 
     int changed = 0;
-    for (size_t i = 0; i < selected_count; ++i)
+    for (size_t i = 0U; i < selected_count; ++i)
         changed += mutate_coordinate(opt, sample, selected[i]);
     return changed != 0;
 }
@@ -516,8 +526,10 @@ enum {
     SA_MOVE_COOLER = 4
 };
 
-static int apply_search_move(Opt *opt, Sample *sample, size_t move) {
+static int apply_search_move(Opt *opt, Sample *sample, size_t move,
+        size_t *executed_move) {
     int changed = 0;
+    size_t actual_move = move;
     switch (move) {
         case SA_MOVE_SINGLE: {
             const Coord c = opt->allowed_coords[(size_t)pcg32_bounded(&opt->rng,
@@ -535,7 +547,9 @@ static int apply_search_move(Opt *opt, Sample *sample, size_t move) {
         const Coord c = opt->allowed_coords[(size_t)pcg32_bounded(&opt->rng,
             (uint32_t)opt->allowed_count)];
         changed = mutate_coordinate(opt, sample, c);
+        actual_move = SA_MOVE_SINGLE;
     }
+    if (executed_move) *executed_move = actual_move;
     return changed;
 }
 
@@ -946,27 +960,33 @@ static double mga_population_diversity(const Opt *opt) {
     return pairs ? total / (double)pairs : 0.0;
 }
 
-static void mga_selection_scores(const Opt *opt,
+static double mga_selection_scores(const Opt *opt,
         double scores[FISSION_MGA_POPULATION]) {
     double fitness[FISSION_MGA_POPULATION];
     double novelty[FISSION_MGA_POPULATION];
-    for (size_t i = 0; i < opt->population_count; ++i) {
+    double total_distance = 0.0;
+    size_t pairs = 0U;
+    const double distance_scale = (double)(opt->allowed_count < 32U
+        ? opt->allowed_count : 32U);
+    for (size_t i = 0U; i < opt->population_count; ++i) {
         fitness[i] = heuristic_fitness(opt, &opt->population[i]);
         novelty[i] = opt->allowed_count ? 1.0 : 0.0;
     }
-    for (size_t i = 0; i < opt->population_count; ++i) {
+    for (size_t i = 0U; i < opt->population_count; ++i) {
         for (size_t j = i + 1U; j < opt->population_count; ++j) {
-            const double distance = (double)mga_sampled_distance(opt,
-                &opt->population[i], &opt->population[j]) /
-                (double)(opt->allowed_count < 32U ? opt->allowed_count : 32U);
+            const double distance = distance_scale > 0.0
+                ? (double)mga_sampled_distance(opt, &opt->population[i],
+                    &opt->population[j]) / distance_scale : 0.0;
             if (distance < novelty[i]) novelty[i] = distance;
             if (distance < novelty[j]) novelty[j] = distance;
+            total_distance += distance;
+            ++pairs;
         }
     }
-    for (size_t i = 0; i < opt->population_count; ++i) {
+    for (size_t i = 0U; i < opt->population_count; ++i) {
         size_t better_count = 0U;
         size_t tied_count = 0U;
-        for (size_t j = 0; j < opt->population_count; ++j) {
+        for (size_t j = 0U; j < opt->population_count; ++j) {
             if (i == j) continue;
             if (fitness[j] < fitness[i]) ++better_count;
             else if (fitness[j] == fitness[i]) ++tied_count;
@@ -977,6 +997,7 @@ static void mga_selection_scores(const Opt *opt,
             0.5 * (double)tied_count) / denominator;
         scores[i] = 0.80 * fitness_rank + 0.20 * novelty[i];
     }
+    return pairs ? total_distance / (double)pairs : 0.0;
 }
 
 static size_t mga_tournament(Opt *opt,
@@ -1070,7 +1091,8 @@ static int calibrate_sa_temperature(Opt *opt) {
         if (sample_copy(candidate, &opt->parent, opt->settings)) return -1;
         const size_t move = weighted_choice(opt, opt->sa_operator_weights,
             FISSION_SA_OPERATORS);
-        (void)apply_search_move(opt, candidate, move);
+        size_t executed_move = move;
+        if (!apply_search_move(opt, candidate, move, &executed_move)) continue;
         if (evaluate_sample(opt, candidate)) return -1;
         const int improved_best = update_best(opt, candidate);
         if (improved_best < 0) return -1;
@@ -1287,7 +1309,8 @@ static int opt_step_sa(Opt *opt) {
         if (sample_copy(candidate, &opt->parent, s)) return -1;
         const size_t move = weighted_choice(opt, opt->sa_operator_weights,
             FISSION_SA_OPERATORS);
-        (void)apply_search_move(opt, candidate, move);
+        size_t executed_move = move;
+        if (!apply_search_move(opt, candidate, move, &executed_move)) continue;
         if (evaluate_sample(opt, candidate)) return -1;
 
         const int improved_best = update_best(opt, candidate);
@@ -1314,7 +1337,7 @@ static int opt_step_sa(Opt *opt) {
         const double reward = improved_best ? 8.0 :
             (delta > 0.0 ? 3.0 + fmin(2.0, (delta / scale) * 20.0) :
                 (accept ? 1.0 : 0.10));
-        update_operator_weight(&opt->sa_operator_weights[move], reward);
+        update_operator_weight(&opt->sa_operator_weights[executed_move], reward);
 
         opt->sa_temperature *= 0.99995;
         adapt_search_temperature(opt, 0.28);
@@ -1343,13 +1366,18 @@ static int mga_refine_offspring(Opt *opt, Sample *offspring, bool *improved_glob
         if (sample_copy(trial, offspring, opt->settings)) return -1;
         const size_t move = weighted_choice(opt, opt->sa_operator_weights,
             FISSION_SA_OPERATORS);
-        (void)apply_search_move(opt, trial, move);
+        size_t executed_move = move;
+        if (!apply_search_move(opt, trial, move, &executed_move)) continue;
         if (evaluate_sample(opt, trial)) return -1;
         const int improved = update_best(opt, trial);
         if (improved < 0) return -1;
         if (improved) *improved_global = true;
-        if (heuristic_fitness(opt, trial) > heuristic_fitness(opt, offspring))
-            swap_samples(offspring, trial);
+        const double before = heuristic_fitness(opt, offspring);
+        const double after = heuristic_fitness(opt, trial);
+        const bool accepted = after > before;
+        if (accepted) swap_samples(offspring, trial);
+        const double reward = improved ? 8.0 : (accepted ? 3.0 : 0.10);
+        update_operator_weight(&opt->sa_operator_weights[executed_move], reward);
     }
     return 0;
 }
@@ -1371,8 +1399,7 @@ static size_t mga_elite_index(const Opt *opt, double *elite_fitness_out) {
 static int opt_step_mga(Opt *opt) {
     Sample *offspring = &opt->children[0];
     double selection_scores[FISSION_MGA_POPULATION] = {0.0};
-    mga_selection_scores(opt, selection_scores);
-    const double diversity_before = mga_population_diversity(opt);
+    const double diversity_before = mga_selection_scores(opt, selection_scores);
     const size_t parent_a = mga_tournament(opt, selection_scores);
     size_t parent_b = mga_tournament(opt, selection_scores);
     if (opt->population_count > 1U) {
@@ -1391,7 +1418,7 @@ static int opt_step_mga(Opt *opt) {
     /* Add one coordinated proposal after the ordinary point mutations. */
     const size_t structural_move = 1U + (size_t)pcg32_bounded(&opt->rng,
         FISSION_SA_OPERATORS - 1U);
-    (void)apply_search_move(opt, offspring, structural_move);
+    (void)apply_search_move(opt, offspring, structural_move, NULL);
     if (evaluate_sample(opt, offspring)) return -1;
 
     bool improved_global = false;
@@ -1541,11 +1568,21 @@ static int opt_step_tabu(Opt *opt) {
     bool found_admissible = false;
     bool found_any = false;
     bool improved_global = false;
+    size_t candidate_moves[FISSION_SA_OPERATORS];
+    for (size_t i = 0U; i < FISSION_SA_OPERATORS; ++i) candidate_moves[i] = i;
+    for (size_t i = FISSION_SA_OPERATORS; i > 1U; --i) {
+        const size_t j = (size_t)pcg32_bounded(&opt->rng, (uint32_t)i);
+        const size_t tmp = candidate_moves[i - 1U];
+        candidate_moves[i - 1U] = candidate_moves[j];
+        candidate_moves[j] = tmp;
+    }
 
     for (size_t attempt = 0; attempt < FISSION_TABU_CANDIDATES; ++attempt) {
         if (sample_copy(candidate, &opt->parent, opt->settings)) return -1;
-        const size_t move = (size_t)pcg32_bounded(&opt->rng, FISSION_SA_OPERATORS);
-        if (!apply_search_move(opt, candidate, move)) continue;
+        const size_t move = attempt < FISSION_SA_OPERATORS
+            ? candidate_moves[attempt]
+            : (size_t)pcg32_bounded(&opt->rng, FISSION_SA_OPERATORS);
+        if (!apply_search_move(opt, candidate, move, NULL)) continue;
         if (evaluate_sample(opt, candidate)) return -1;
 
         const int improved = update_best(opt, candidate);
@@ -1595,7 +1632,11 @@ static int opt_step_tabu(Opt *opt) {
         const int old_tile = opt->parent.state[index];
         if (selected->state[index] == old_tile) continue;
         opt->tabu_tile[i] = old_tile;
-        const uint64_t tenure = 7U + (uint64_t)pcg32_bounded(&opt->rng, 13U);
+        uint64_t tenure_pressure = opt->sa_stagnation /
+            (opt->allowed_count ? (uint64_t)opt->allowed_count : 1U);
+        if (tenure_pressure > 12U) tenure_pressure = 12U;
+        const uint64_t tenure = 7U + tenure_pressure +
+            (uint64_t)pcg32_bounded(&opt->rng, 13U);
         opt->tabu_until[i] = opt->total_steps > UINT64_MAX - tenure - 1U
             ? UINT64_MAX : opt->total_steps + tenure + 1U;
     }
@@ -1608,7 +1649,15 @@ static int opt_step_tabu(Opt *opt) {
     uint64_t restart_interval = (uint64_t)opt->allowed_count * 12U;
     if (restart_interval < 4096U) restart_interval = 4096U;
     if (opt->sa_stagnation >= restart_interval) {
-        if (randomize_sample(opt, &opt->parent)) return -1;
+        size_t diversification_moves = opt->allowed_count / 16U;
+        if (diversification_moves < 4U) diversification_moves = 4U;
+        if (diversification_moves > 24U) diversification_moves = 24U;
+        for (size_t i = 0U; i < diversification_moves; ++i) {
+            const size_t move = weighted_choice(opt, opt->sa_operator_weights,
+                FISSION_SA_OPERATORS);
+            (void)apply_search_move(opt, &opt->parent, move, NULL);
+        }
+        if (evaluate_sample(opt, &opt->parent)) return -1;
         const int improved = update_best(opt, &opt->parent);
         if (improved < 0) return -1;
         opt->parent_fitness = heuristic_fitness(opt, &opt->parent);
@@ -1784,10 +1833,22 @@ int opt_step(Opt *opt, double *loss_out) {
     for (int i = 0; i < FISSION_N_CHILDREN; ++i) {
         Sample *child = &opt->children[i];
         if (sample_copy(child, &opt->parent, s)) return -1;
-        const int x = (int)pcg32_bounded(&opt->rng, (uint32_t)s->size_x);
-        const int y = (int)pcg32_bounded(&opt->rng, (uint32_t)s->size_y);
-        const int z = (int)pcg32_bounded(&opt->rng, (uint32_t)s->size_z);
-        if (mutate_and_evaluate(opt, child, x, y, z)) return -1;
+        const double baseline_quality = heuristic_fitness(opt, &opt->parent);
+        size_t executed_move = 0U;
+        int changed = apply_search_move(opt, child,
+            weighted_choice(opt, opt->sa_operator_weights, FISSION_SA_OPERATORS),
+            &executed_move);
+        if (!changed) {
+            const Coord c = opt->allowed_coords[(size_t)pcg32_bounded(&opt->rng,
+                (uint32_t)opt->allowed_count)];
+            changed = mutate_coordinate(opt, child, c);
+            executed_move = SA_MOVE_SINGLE;
+        }
+        if (!changed) continue;
+        if (evaluate_sample(opt, child)) return -1;
+        const double measured_quality = heuristic_fitness(opt, child);
+        update_operator_weight(&opt->sa_operator_weights[executed_move],
+            measured_quality > baseline_quality ? 3.0 : 0.10);
         const double fitness = current_fitness(opt, child);
         if (!i || fitness > best_fitness) {
             best_child = i;

@@ -88,6 +88,7 @@ typedef struct {
     unsigned char *is_active;
     unsigned char *is_moderator_in_line;
     unsigned char *visited;
+    unsigned char *is_accessible;
     size_t *stack;
     const int *state;
     const Settings *settings;

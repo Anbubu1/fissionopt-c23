@@ -1,4 +1,4 @@
-OPT       ?= -O3 -march=native -DNDEBUG -fno-math-errno -flto -ffast-math -funroll-loops -fno-semantic-interposition
+OPT       ?= -O3 -march=native -DNDEBUG -fno-math-errno -flto -funroll-loops -fno-semantic-interposition
 PREFIX    ?= /usr/local
 TARGET    := fissionopt
 BUILD_DIR := build
@@ -46,11 +46,12 @@ clean:
 
 -include $(OBJECTS:.o=.d)
 
-# Runs every heuristic from a clean initialization with identical settings and seed.
+# Runs each maintained heuristic from a clean initialization with identical settings and seed.
 # Each process stops at the first of the 600-second timeout or 1024 MiB RSS cap.
 .PHONY: benchmark benchmark-mlp benchmark-sa benchmark-mga benchmark-alns benchmark-tabu
 
-benchmark: benchmark-mlp benchmark-sa benchmark-mga benchmark-alns benchmark-tabu
+# ALNS is retained only as a legacy/manual target; it is excluded from the maintained suite.
+benchmark: benchmark-mlp benchmark-sa benchmark-mga benchmark-tabu
 	@echo "All benchmarks complete. Results: $(BENCHMARK_DIR)/*.log"
 
 benchmark-mlp: $(TARGET) $(BENCHMARK_INI)
@@ -68,6 +69,7 @@ benchmark-mga: $(TARGET) $(BENCHMARK_INI)
 	@echo "Benchmarking MGA"
 	@./$(TARGET) --ini $(BENCHMARK_INI) --heuristic mga --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/mga.state >$(BENCHMARK_DIR)/mga.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/mga.log; exit $$status; }
 
+# Deprecated legacy benchmark; not part of the maintained benchmark suite.
 benchmark-alns: $(TARGET) $(BENCHMARK_INI)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking ALNS"

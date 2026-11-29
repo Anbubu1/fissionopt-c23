@@ -57,9 +57,9 @@ static void print_help(FILE *stream) {
         "      --oom N              Stop when process RSS reaches N MiB at the next\n"
         "                            completed optimizer step; save state and emit the\n"
         "                            best design. N is a finite positive float.\n"
-        "      --heuristic NAME     Select mlp (default), sa, mga, alns, or tabu\n"
-        "                            (short-term-memory Tabu Search). The selection is\n"
-        "                            saved in checkpoints.\n"
+        "      --heuristic NAME     Select mlp (default), sa, mga, or tabu\n"
+        "                            (short-term-memory Tabu Search). alns remains\n"
+        "                            available only for deprecated legacy compatibility.\n"
         "      --seed U64           Set the PRNG seed for a new run (default: 5489).\n"
         "      --fuel-type NAME     Override fuel_base_power and fuel_base_heat using\n"
         "                            a named fuel preset. Invalid names list all presets.\n\n"
@@ -70,7 +70,7 @@ static void print_help(FILE *stream) {
         "Examples:\n"
         "  fissionopt --ini reactor.ini --timeout 3600\n"
         "  fissionopt --ini reactor.ini --oom 1024 --state run.state\n"
-        "  fissionopt --ini reactor.ini --heuristic alns --seed 42\n"
+        "  fissionopt --ini reactor.ini --heuristic tabu --seed 42\n"
         "  fissionopt --continue run.state --timeout 600\n"
         "  fissionopt --ini-template > reactor.ini\n",
         stream);
@@ -92,7 +92,7 @@ static bool print_option_help(FILE *stream, const char *option) {
     } else if (!strcmp(option, "--oom") || !strcmp(option, "oom")) {
         (void)fputs("--oom N\nStop when resident set size reaches N MiB, checked after each completed optimizer step. N must be finite and greater than zero.\n", stream);
     } else if (!strcmp(option, "--heuristic") || !strcmp(option, "heuristic")) {
-        (void)fputs("--heuristic NAME\nSelect mlp, sa, mga (memetic genetic algorithm), alns (adaptive large neighbourhood search), or tabu (short-term-memory Tabu Search). Defaults to mlp for new runs; a checkpoint restores its saved heuristic.\n", stream);
+        (void)fputs("--heuristic NAME\nSelect mlp, sa, mga (memetic genetic algorithm), or tabu (short-term-memory Tabu Search). alns is deprecated and retained only for legacy compatibility. Defaults to mlp for new runs; a checkpoint restores its saved heuristic.\n", stream);
     } else if (!strcmp(option, "--seed") || !strcmp(option, "seed")) {
         (void)fputs("--seed U64\nSet the 64-bit unsigned PRNG seed for a new run. Defaults to 5489; a checkpoint restores its saved random-generator state.\n", stream);
     } else if (!strcmp(option, "--fuel-type") || !strcmp(option, "fuel-type")) {

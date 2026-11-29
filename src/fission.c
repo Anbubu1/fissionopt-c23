@@ -120,8 +120,10 @@ int evaluator_init(Evaluator *e, const Settings *s) {
     e->is_active = calloc(e->volume, sizeof(*e->is_active));
     e->is_moderator_in_line = calloc(e->volume, sizeof(*e->is_moderator_in_line));
     e->visited = calloc(e->volume, sizeof(*e->visited));
+    e->is_accessible = calloc(e->volume, sizeof(*e->is_accessible));
     e->stack = malloc(e->volume * sizeof(*e->stack));
-    if (!e->mults || !e->rules || !e->is_active || !e->is_moderator_in_line || !e->visited || !e->stack) {
+    if (!e->mults || !e->rules || !e->is_active || !e->is_moderator_in_line ||
+        !e->visited || !e->is_accessible || !e->stack) {
         evaluator_destroy(e);
         return -1;
     }
@@ -134,6 +136,7 @@ void evaluator_destroy(Evaluator *e) {
     free(e->is_active);
     free(e->is_moderator_in_line);
     free(e->visited);
+    free(e->is_accessible);
     free(e->stack);
     memset(e, 0, sizeof(*e));
 }
@@ -211,34 +214,64 @@ static int count_casing_neighbors(const Evaluator *e, int x, int y, int z) {
          + (int)!in_bounds(e, x, y, z + 1);
 }
 
-/* Iterative equivalent of the original recursive accessibility walk. */
-static bool check_accessibility(Evaluator *e, int compatible, int sx, int sy, int sz) {
-    memset(e->visited, 0, e->volume * sizeof(*e->visited));
-    size_t top = 0U;
-    const size_t start = state_index(e->settings, sx, sy, sz);
-    e->visited[start] = 1U;
-    e->stack[top++] = start;
-    while (top) {
-        const size_t i = e->stack[--top];
-        const int z = (int)(i % (size_t)e->size_z);
-        const size_t q = i / (size_t)e->size_z;
-        const int y = (int)(q % (size_t)e->size_y);
-        const int x = (int)(q / (size_t)e->size_y);
-        const int dx[6] = {-1, 1, 0, 0, 0, 0};
-        const int dy[6] = {0, 0, -1, 1, 0, 0};
-        const int dz[6] = {0, 0, 0, 0, -1, 1};
-        for (int d = 0; d < 6; ++d) {
-            const int nx = x + dx[d], ny = y + dy[d], nz = z + dz[d];
-            if (!in_bounds(e, nx, ny, nz)) return true;
-            const size_t ni = state_index(e->settings, nx, ny, nz);
-            if (e->visited[ni]) continue;
-            const int tile = e->state[ni];
-            if (!is_air_or_compatible(tile, compatible)) continue;
-            e->visited[ni] = 1U;
-            e->stack[top++] = ni;
+/* Compute cooler accessibility once per compatible cooler type. A traversal
+   visits each air/compatible-cooler component once, then marks every cooler in
+   that component when it reaches the exterior. This preserves the per-cooler
+   rule while avoiding one full flood fill per active cooler. */
+static void compute_cooler_accessibility(Evaluator *e) {
+    enum { ACTIVE_COOLER_TYPES = TILE_CELL - TILE_ACTIVE_BASE };
+    static const int dx[6] = {-1, 1, 0, 0, 0, 0};
+    static const int dy[6] = {0, 0, -1, 1, 0, 0};
+    static const int dz[6] = {0, 0, 0, 0, -1, 1};
+    unsigned char present[ACTIVE_COOLER_TYPES] = {0U};
+
+    memset(e->is_accessible, 0, e->volume * sizeof(*e->is_accessible));
+    for (size_t i = 0U; i < e->volume; ++i) {
+        const int tile = e->state[i];
+        if (tile >= TILE_ACTIVE_BASE && tile < TILE_CELL)
+            present[tile - TILE_ACTIVE_BASE] = 1U;
+    }
+
+    for (int type = 0; type < ACTIVE_COOLER_TYPES; ++type) {
+        if (!present[type]) continue;
+        const int compatible = TILE_ACTIVE_BASE + type;
+        memset(e->visited, 0, e->volume * sizeof(*e->visited));
+
+        for (size_t start = 0U; start < e->volume; ++start) {
+            if (e->state[start] != compatible || e->visited[start]) continue;
+
+            size_t head = 0U, tail = 0U;
+            bool reaches_exterior = false;
+            e->visited[start] = 1U;
+            e->stack[tail++] = start;
+            while (head < tail) {
+                const size_t i = e->stack[head++];
+                const int z = (int)(i % (size_t)e->size_z);
+                const size_t q = i / (size_t)e->size_z;
+                const int y = (int)(q % (size_t)e->size_y);
+                const int x = (int)(q / (size_t)e->size_y);
+                for (int d = 0; d < 6; ++d) {
+                    const int nx = x + dx[d], ny = y + dy[d], nz = z + dz[d];
+                    if (!in_bounds(e, nx, ny, nz)) {
+                        reaches_exterior = true;
+                        continue;
+                    }
+                    const size_t ni = state_index(e->settings, nx, ny, nz);
+                    if (e->visited[ni] ||
+                        !is_air_or_compatible(e->state[ni], compatible)) continue;
+                    e->visited[ni] = 1U;
+                    e->stack[tail++] = ni;
+                }
+            }
+
+            if (reaches_exterior) {
+                for (size_t i = 0U; i < tail; ++i) {
+                    const size_t index = e->stack[i];
+                    if (e->state[index] == compatible) e->is_accessible[index] = 1U;
+                }
+            }
         }
     }
-    return false;
 }
 
 static void evaluation_compute(const Settings *s, Evaluation *v) {
@@ -262,6 +295,8 @@ int evaluator_run(Evaluator *e, const int *state, Evaluation *v) {
     memset(e->is_active, 0, e->volume * sizeof(*e->is_active));
     memset(e->is_moderator_in_line, 0, e->volume * sizeof(*e->is_moderator_in_line));
     e->state = state;
+    if (e->settings->ensure_active_cooler_accessible)
+        compute_cooler_accessibility(e);
 
     for (int x = 0; x < e->size_x; ++x) {
         for (int y = 0; y < e->size_y; ++y) {
@@ -282,7 +317,7 @@ int evaluator_run(Evaluator *e, const int *state, Evaluation *v) {
                         e->rules[i] = tile;
                     } else if (tile < TILE_CELL) {
                         if (e->settings->ensure_active_cooler_accessible &&
-                            !check_accessibility(e, tile, x, y, z)) e->rules[i] = -1;
+                            !e->is_accessible[i]) e->rules[i] = -1;
                         else e->rules[i] = tile - TILE_ACTIVE_BASE;
                     } else {
                         e->rules[i] = -1;
