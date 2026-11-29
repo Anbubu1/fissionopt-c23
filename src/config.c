@@ -205,7 +205,7 @@ void print_ini_template(FILE *stream) {
         "ensure_heat_neutral = true\n"
         "; Optimization objective: power, breeder, or efficiency.\n"
         "goal = power\n"
-        "; Mirror mutations across the selected reactor axes.\n"
+        "; Mirror mutations across the selected reactor axes. Forcing symmetry will almost always result in a better reactor.\n"
         "sym_x = true\n"
         "sym_y = true\n"
         "sym_z = true\n"

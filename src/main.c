@@ -34,6 +34,7 @@ typedef struct {
 } CliOptions;
 
 static volatile sig_atomic_t stop_signal = 0;
+static bool preview_use_color = false;
 
 static void signal_handler(int signo) {
     stop_signal = signo;
@@ -285,6 +286,72 @@ static const char *const preview_names[TILE_AIR + 1] = {
     "Fuel cell", "Moderator", "Air / empty"
 };
 
+
+static const unsigned char preview_rgb[TILE_AIR + 1][3] = {
+    {  30, 144, 255 },   // Wt
+    { 255,   0,   0 },  // Rs
+    { 211, 211, 211 },  // Qz
+    { 255, 215,   0 },  // Au
+    { 221, 204,   0 },  // Gs
+    {   0,   0, 255 },  // Lp
+    { 176, 224, 230 },  // Dm
+    { 240, 128, 128 },  // He
+    {   0, 128, 128 },  // Ed
+    {   0, 191, 255 },  // Ct
+    { 245, 222, 179 },  // Fe
+    {   0, 128,   0 },  // Em
+    { 165,  42,  42 },  // Cu
+    { 176, 196, 222 },  // Sn
+    { 255, 192, 203 },  // Mg
+
+
+    {  30, 144, 255 },  // Wt
+    { 255,   0,   0 },  // Rs
+    { 211, 211, 211 },  // Qz
+    { 255, 215,   0 },  // Au
+    { 221, 204,   0 },  // Gs
+    {   0,   0, 255 },  // Lp
+    { 176, 224, 230 },  // Dm
+    { 240, 128, 128 },  // He
+    {   0, 128, 128 },  // Ed
+    {   0, 191, 255 },  // Ct
+    { 245, 222, 179 },  // Fe
+    {   0, 128,   0 },  // Em
+    { 165,  42,  42 },  // Cu
+    { 176, 196, 222 },  // Sn
+    { 255, 192, 203 },  // Mg
+
+
+    { 128, 128, 128 },  // cell
+    {  64,  64,  64 },  // mod
+    { 255, 255, 255 }   // air
+};
+
+
+static bool stderr_supports_color(void) {
+    const char *no_color = getenv("NO_COLOR");
+    const char *term = getenv("TERM");
+
+
+    return isatty(STDERR_FILENO) &&
+           !(no_color && no_color[0] != '\0') &&
+           !(term && !strcmp(term, "dumb"));
+}
+
+
+static int print_preview_code(int tile) {
+    if (!preview_use_color)
+        return fprintf(stderr, "%s", preview_codes[tile]);
+
+
+    return fprintf(stderr, "\x1b[38;2;%u;%u;%um%s\x1b[0m",
+        (unsigned)preview_rgb[tile][0],
+        (unsigned)preview_rgb[tile][1],
+        (unsigned)preview_rgb[tile][2],
+        preview_codes[tile]);
+}
+
+
 static int emit_best_preview(const Opt *opt, const Settings *s) {
     size_t counts[TILE_AIR + 1] = {0};
 
@@ -310,8 +377,8 @@ static int emit_best_preview(const Opt *opt, const Settings *s) {
             if (fputs("  ", stderr) == EOF) return -1;
             for (int z = 0; z < s->size_z; ++z) {
                 const int tile = opt->best.state[state_index(s, x, y, z)];
-                if (fprintf(stderr, "%s%s", preview_codes[tile],
-                        z + 1 < s->size_z ? " " : "") < 0) return -1;
+                if (print_preview_code(tile) < 0) return -1;
+                if (z + 1 < s->size_z && fputc(' ', stderr) == EOF) return -1;
             }
             if (fputc('\n', stderr) == EOF) return -1;
         }
@@ -321,8 +388,10 @@ static int emit_best_preview(const Opt *opt, const Settings *s) {
     if (fputs("Legend (two-character code; count in the interior)\n", stderr) == EOF) return -1;
     for (int tile = 0; tile <= TILE_AIR; ++tile) {
         if (tile != TILE_AIR && counts[tile] == 0U) continue;
-        if (fprintf(stderr, "  %s  %-24s ×%zu\n",
-                preview_codes[tile], preview_names[tile], counts[tile]) < 0) return -1;
+        if (fputs("  ", stderr) == EOF ||
+            print_preview_code(tile) < 0 ||
+            fprintf(stderr, "  %-24s ×%zu\n",
+                preview_names[tile], counts[tile]) < 0) return -1;
     }
     return fflush(stderr) ? -1 : 0;
 }
@@ -337,6 +406,7 @@ static void install_signal_handlers(void) {
 }
 
 int main(int argc, char **argv) {
+    preview_use_color = stderr_supports_color();
     install_signal_handlers();
     CliOptions cli;
     const int parse_status = parse_cli(argc, argv, &cli);
@@ -370,7 +440,7 @@ int main(int argc, char **argv) {
             print_fuel_types(stderr);
             return 2;
         }
-        const Heuristic heuristic = cli.heuristic_set ? cli.heuristic : HEURISTIC_MLP;
+        const Heuristic heuristic = cli.heuristic_set ? cli.heuristic : HEURISTIC_SA;
         const uint64_t seed = cli.seed_set ? cli.seed : DEFAULT_SEED;
         if (opt_init_heuristic(&opt, &settings, seed, heuristic)) {
             (void)fputs("error: failed to initialize optimizer or selected heuristic\n", stderr);
