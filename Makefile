@@ -4,6 +4,7 @@ TARGET    := fissionopt
 BUILD_DIR := build
 BENCHMARK_DIR ?= benchmark-results
 BENCHMARK_INI ?= benchmark.ini
+BENCHMARK_SEED ?= 5489
 
 DEPS_DIR := deps
 INI_DIR  := $(DEPS_DIR)/inih
@@ -45,14 +46,16 @@ clean:
 
 -include $(OBJECTS:.o=.d)
 
-# Runs each heuristic from a clean initialization with identical settings and limits.
+# Runs each heuristic from a clean initialization with identical settings and seed.
 # Each process stops at the first of the 600-second timeout or 1024 MiB RSS cap.
 benchmark: $(TARGET) $(BENCHMARK_INI)
 	@mkdir -p $(BENCHMARK_DIR)
-	@echo "Benchmarking MLP (logs: $(BENCHMARK_DIR)/mlp.log)"
-	@./$(TARGET) --ini $(BENCHMARK_INI) --heuristic mlp --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/mlp.state >$(BENCHMARK_DIR)/mlp.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/mlp.log; exit $$status; }
-	@echo "Benchmarking SA (logs: $(BENCHMARK_DIR)/sa.log)"
-	@./$(TARGET) --ini $(BENCHMARK_INI) --heuristic sa --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/sa.state >$(BENCHMARK_DIR)/sa.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/sa.log; exit $$status; }
-	@echo "Benchmarking VNS (logs: $(BENCHMARK_DIR)/vns.log)"
-	@./$(TARGET) --ini $(BENCHMARK_INI) --heuristic vns --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/vns.state >$(BENCHMARK_DIR)/vns.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/vns.log; exit $$status; }
+	@echo "Benchmarking MLP (seed=$(BENCHMARK_SEED), logs: $(BENCHMARK_DIR)/mlp.log)"
+	@./$(TARGET) --ini $(BENCHMARK_INI) --heuristic mlp --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/mlp.state >$(BENCHMARK_DIR)/mlp.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/mlp.log; exit $$status; }
+	@echo "Benchmarking SA (seed=$(BENCHMARK_SEED), logs: $(BENCHMARK_DIR)/sa.log)"
+	@./$(TARGET) --ini $(BENCHMARK_INI) --heuristic sa --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/sa.state >$(BENCHMARK_DIR)/sa.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/sa.log; exit $$status; }
+	@echo "Benchmarking MGA (seed=$(BENCHMARK_SEED), logs: $(BENCHMARK_DIR)/mga.log)"
+	@./$(TARGET) --ini $(BENCHMARK_INI) --heuristic mga --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/mga.state >$(BENCHMARK_DIR)/mga.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/mga.log; exit $$status; }
+	@echo "Benchmarking ALNS (seed=$(BENCHMARK_SEED), logs: $(BENCHMARK_DIR)/alns.log)"
+	@./$(TARGET) --ini $(BENCHMARK_INI) --heuristic alns --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/alns.state >$(BENCHMARK_DIR)/alns.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/alns.log; exit $$status; }
 	@echo "Benchmark complete. Per-run summaries: $(BENCHMARK_DIR)/*.log"

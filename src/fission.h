@@ -19,7 +19,8 @@ enum {
 typedef enum {
     HEURISTIC_MLP = 0,
     HEURISTIC_SA = 1,
-    HEURISTIC_VNS = 2
+    HEURISTIC_MGA = 2,
+    HEURISTIC_ALNS = 3
 } Heuristic;
 
 enum {
@@ -36,6 +37,9 @@ enum {
 #define FISSION_N_POOL 1000000U
 #define FISSION_N_CHILDREN 4
 #define FISSION_LOSS_HISTORY 256
+#define FISSION_MGA_POPULATION 12U
+#define FISSION_ALNS_DESTROY_OPERATORS 4U
+#define FISSION_ALNS_REPAIR_OPERATORS 3U
 
 typedef struct {
     int x, y, z;
@@ -100,7 +104,12 @@ typedef struct {
     Sample parent, best;
     Sample children[FISSION_N_CHILDREN];
     Pcg32 rng;
+    uint64_t seed;
     Net *net;
+    Sample *population;
+    size_t population_count;
+    Coord *alns_removed;
+    size_t alns_removed_capacity;
     bool inference_failed;
     bool best_changed;
     double loss_history[FISSION_LOSS_HISTORY];
@@ -112,8 +121,8 @@ typedef struct {
     double sa_temperature;
     double sa_initial_temperature;
     uint64_t sa_stagnation;
-    int vns_neighborhood;
-    bool vns_shake_pending;
+    double alns_destroy_weights[FISSION_ALNS_DESTROY_OPERATORS];
+    double alns_repair_weights[FISSION_ALNS_REPAIR_OPERATORS];
 } Opt;
 
 void pcg32_seed(Pcg32 *rng, uint64_t seed, uint64_t sequence);

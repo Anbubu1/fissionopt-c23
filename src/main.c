@@ -26,6 +26,8 @@ typedef struct {
     bool state_explicit;
     bool timeout_set;
     bool oom_set;
+    bool seed_set;
+    uint64_t seed;
     double timeout_seconds;
     double oom_mib;
     bool ini_template;
@@ -55,9 +57,10 @@ static void print_help(FILE *stream) {
         "      --oom N              Stop when process RSS reaches N MiB at the next\n"
         "                            completed optimizer step; save state and emit the\n"
         "                            best design. N is a finite positive float.\n"
-        "      --heuristic NAME     Select mlp (default), sa (simulated annealing), or\n"
-        "                            vns (variable-neighbourhood search). The selection\n"
-        "                            is saved in checkpoints.\n"
+        "      --heuristic NAME     Select mlp (default), sa, mga (memetic genetic\n"
+        "                            algorithm), or alns (adaptive large neighbourhood\n"
+        "                            search). The selection is saved in checkpoints.\n"
+        "      --seed U64           Set the PRNG seed for a new run (default: 5489).\n"
         "      --fuel-type NAME     Override fuel_base_power and fuel_base_heat using\n"
         "                            a named fuel preset. Invalid names list all presets.\n\n"
         "Output:\n"
@@ -67,7 +70,7 @@ static void print_help(FILE *stream) {
         "Examples:\n"
         "  fissionopt --ini reactor.ini --timeout 3600\n"
         "  fissionopt --ini reactor.ini --oom 1024 --state run.state\n"
-        "  fissionopt --ini reactor.ini --heuristic sa --fuel-type e2e-lecm-247-oxide\n"
+        "  fissionopt --ini reactor.ini --heuristic alns --seed 42\n"
         "  fissionopt --continue run.state --timeout 600\n"
         "  fissionopt --ini-template > reactor.ini\n",
         stream);
@@ -89,7 +92,9 @@ static bool print_option_help(FILE *stream, const char *option) {
     } else if (!strcmp(option, "--oom") || !strcmp(option, "oom")) {
         (void)fputs("--oom N\nStop when resident set size reaches N MiB, checked after each completed optimizer step. N must be finite and greater than zero.\n", stream);
     } else if (!strcmp(option, "--heuristic") || !strcmp(option, "heuristic")) {
-        (void)fputs("--heuristic NAME\nSelect mlp, sa (simulated annealing), or vns (variable-neighbourhood search). Defaults to mlp for new runs; a checkpoint restores its saved heuristic.\n", stream);
+        (void)fputs("--heuristic NAME\nSelect mlp, sa, mga (memetic genetic algorithm), or alns (adaptive large neighbourhood search). Defaults to mlp for new runs; a checkpoint restores its saved heuristic.\n", stream);
+    } else if (!strcmp(option, "--seed") || !strcmp(option, "seed")) {
+        (void)fputs("--seed U64\nSet the 64-bit unsigned PRNG seed for a new run. Defaults to 5489; a checkpoint restores its saved random-generator state.\n", stream);
     } else if (!strcmp(option, "--fuel-type") || !strcmp(option, "fuel-type")) {
         (void)fputs("--fuel-type NAME\nOverride fuel_base_power and fuel_base_heat from the INI configuration with a named fuel preset. Use a listed normalized key such as e2e-lecm-247-oxide.\n", stream);
     } else {
@@ -108,10 +113,24 @@ static bool parse_positive_float(const char *arg, double *out) {
     return true;
 }
 
+static bool parse_u64(const char *arg, uint64_t *out) {
+    if (!arg || !arg[0]) return false;
+    for (const unsigned char *p = (const unsigned char *)arg; *p; ++p)
+        if (*p < (unsigned char)'0' || *p > (unsigned char)'9') return false;
+    errno = 0;
+    char *end = NULL;
+    const unsigned long long value = strtoull(arg, &end, 10);
+    if (errno == ERANGE || end == arg || *end != '\0' ||
+        value > (unsigned long long)UINT64_MAX) return false;
+    *out = (uint64_t)value;
+    return true;
+}
+
 static bool parse_heuristic(const char *value, Heuristic *out) {
     if (!strcasecmp(value, "mlp")) *out = HEURISTIC_MLP;
     else if (!strcasecmp(value, "sa")) *out = HEURISTIC_SA;
-    else if (!strcasecmp(value, "vns")) *out = HEURISTIC_VNS;
+    else if (!strcasecmp(value, "mga")) *out = HEURISTIC_MGA;
+    else if (!strcasecmp(value, "alns")) *out = HEURISTIC_ALNS;
     else return false;
     return true;
 }
@@ -134,7 +153,8 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
         }
         if (!strcmp(arg, "--ini") || !strcmp(arg, "--continue") || !strcmp(arg, "--state") ||
             !strcmp(arg, "--timeout") || !strcmp(arg, "--oom") ||
-            !strcmp(arg, "--heuristic") || !strcmp(arg, "--fuel-type")) {
+            !strcmp(arg, "--heuristic") || !strcmp(arg, "--fuel-type") ||
+            !strcmp(arg, "--seed")) {
             if (i + 1 >= argc) {
                 (void)fprintf(stderr, "error: %s requires a parameter\n", arg);
                 if (!strcmp(arg, "--fuel-type")) print_fuel_types(stderr);
@@ -158,7 +178,7 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
                 options->state_explicit = true;
             } else if (!strcmp(arg, "--heuristic")) {
                 if (options->heuristic_set || !parse_heuristic(value, &options->heuristic)) {
-                    (void)fprintf(stderr, "error: --heuristic expects mlp, sa, or vns (and may only be specified once); valid heuristics: mlp, sa, vns\n");
+                    (void)fprintf(stderr, "error: --heuristic expects mlp, sa, mga, or alns (and may only be specified once); valid heuristics: mlp, sa, mga, alns\n");
                     return -1;
                 }
                 options->heuristic_set = true;
@@ -170,6 +190,12 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
                 }
                 options->fuel_type = value;
                 options->fuel_type_set = true;
+            } else if (!strcmp(arg, "--seed")) {
+                if (options->seed_set || !parse_u64(value, &options->seed)) {
+                    (void)fputs("error: --seed expects one unsigned 64-bit integer in decimal form and may only be specified once\n", stderr);
+                    return -1;
+                }
+                options->seed_set = true;
             } else if (!strcmp(arg, "--timeout")) {
                 if (options->timeout_set || !parse_positive_float(value, &options->timeout_seconds)) {
                     (void)fprintf(stderr, "error: --timeout expects one finite, positive float (seconds)\n");
@@ -190,7 +216,7 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
     }
     if (options->ini_template) {
         if (options->ini_path || options->continue_path || options->state_explicit || options->timeout_set ||
-            options->oom_set || options->heuristic_set || options->fuel_type_set) {
+            options->oom_set || options->heuristic_set || options->fuel_type_set || options->seed_set) {
             (void)fputs("error: --ini-template cannot be combined with other options\n", stderr);
             return -1;
         }
@@ -198,6 +224,10 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
     }
     if ((options->ini_path != NULL) == (options->continue_path != NULL)) {
         (void)fputs("error: specify exactly one of --ini PATH or --continue PATH\n", stderr);
+        return -1;
+    }
+    if (options->seed_set && options->continue_path) {
+        (void)fputs("error: --seed applies only to a new --ini run; checkpoints restore their saved RNG state\n", stderr);
         return -1;
     }
     if (options->fuel_type_set && !options->ini_path) {
@@ -340,7 +370,8 @@ int main(int argc, char **argv) {
             return 2;
         }
         const Heuristic heuristic = cli.heuristic_set ? cli.heuristic : HEURISTIC_MLP;
-        if (opt_init_heuristic(&opt, &settings, DEFAULT_SEED, heuristic)) {
+        const uint64_t seed = cli.seed_set ? cli.seed : DEFAULT_SEED;
+        if (opt_init_heuristic(&opt, &settings, seed, heuristic)) {
             (void)fputs("error: failed to initialize optimizer or selected heuristic\n", stderr);
             return 1;
         }
@@ -353,8 +384,8 @@ int main(int argc, char **argv) {
     int exit_status = 0;
     double last_loss = NAN;
 
-    (void)fprintf(stderr, "fissionopt: %s, heuristic=%s, %dx%dx%d, neural-net=%s, fuel=[%.10g, %.10g], checkpoint=%s\n",
-        cli.continue_path ? "resumed" : "started", heuristic_name(opt.heuristic),
+    (void)fprintf(stderr, "fissionopt: %s, heuristic=%s, seed=%" PRIu64 ", %dx%dx%d, neural-net=%s, fuel=[%.10g, %.10g], checkpoint=%s\n",
+        cli.continue_path ? "resumed" : "started", heuristic_name(opt.heuristic), opt.seed,
         settings.size_x, settings.size_y, settings.size_z,
         opt.net ? "enabled" : "disabled", settings.fuel_base_power, settings.fuel_base_heat, cli.state_path);
 
@@ -409,8 +440,8 @@ int main(int argc, char **argv) {
     }
 
     const Evaluation *eval = &opt.best.value;
-    (void)fprintf(stderr, "\nalgorithm: pre-overhaul\nheuristic: %s\nsteps: %"PRIu64"\nevaluations: %"PRIu64"\nepisode: %d\nstage: %d\niteration: %d\ndimensions: [%d, %d, %d]\nfuel: [%.10g, %.10g]\nmetrics:\n - power: %.10g\n - heat: %.10g\n - cooling: %.10g\n - net_heat: %.10g\n - duty_cycle: %.10g%%\n - average_power: %.10g\n - average_breeding: %.10g\n - efficiency: %.10g%%\n",
-            heuristic_name(opt.heuristic), opt.total_steps, opt.total_evaluations,
+    (void)fprintf(stderr, "\nalgorithm: pre-overhaul\nheuristic: %s\nseed: %" PRIu64 "\nsteps: %"PRIu64"\nevaluations: %"PRIu64"\nepisode: %d\nstage: %d\niteration: %d\ndimensions: [%d, %d, %d]\nfuel: [%.10g, %.10g]\nmetrics:\n - power: %.10g\n - heat: %.10g\n - cooling: %.10g\n - net_heat: %.10g\n - duty_cycle: %.10g%%\n - average_power: %.10g\n - average_breeding: %.10g\n - efficiency: %.10g%%\n",
+            heuristic_name(opt.heuristic), opt.seed, opt.total_steps, opt.total_evaluations,
             opt.n_episode, opt.n_stage, opt.n_iteration,
             settings.size_x, settings.size_y, settings.size_z,
             settings.fuel_base_power, settings.fuel_base_heat, eval->power, eval->heat, eval->cooling,

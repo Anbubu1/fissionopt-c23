@@ -8,7 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define CHECKPOINT_VERSION 5U
+#define CHECKPOINT_VERSION 7U
 
 static const unsigned char checkpoint_magic[8] = {'F','I','S','S','I','O','N','\0'};
 
@@ -29,8 +29,9 @@ typedef struct {
     uint8_t inference_failed;
     uint8_t best_changed;
     uint8_t heuristic;
-    uint8_t vns_shake_pending;
-    int32_t vns_neighborhood;
+    uint64_t seed;
+    double alns_destroy_weights[FISSION_ALNS_DESTROY_OPERATORS];
+    double alns_repair_weights[FISSION_ALNS_REPAIR_OPERATORS];
     double sa_temperature;
     double sa_initial_temperature;
     uint64_t sa_stagnation;
@@ -82,6 +83,7 @@ int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, 
     const uint32_t version = CHECKPOINT_VERSION;
     const uint8_t has_net = opt->net != NULL;
     const uint64_t allowed_count = (uint64_t)opt->allowed_count;
+    const uint64_t population_count = (uint64_t)opt->population_count;
     CheckpointMeta meta;
     memset(&meta, 0, sizeof(meta));
     meta.n_episode = opt->n_episode;
@@ -94,8 +96,9 @@ int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, 
     meta.inference_failed = (uint8_t)opt->inference_failed;
     meta.best_changed = (uint8_t)opt->best_changed;
     meta.heuristic = (uint8_t)opt->heuristic;
-    meta.vns_shake_pending = (uint8_t)opt->vns_shake_pending;
-    meta.vns_neighborhood = opt->vns_neighborhood;
+    meta.seed = opt->seed;
+    memcpy(meta.alns_destroy_weights, opt->alns_destroy_weights, sizeof(meta.alns_destroy_weights));
+    memcpy(meta.alns_repair_weights, opt->alns_repair_weights, sizeof(meta.alns_repair_weights));
     meta.sa_temperature = opt->sa_temperature;
     meta.sa_initial_temperature = opt->sa_initial_temperature;
     meta.sa_stagnation = opt->sa_stagnation;
@@ -129,12 +132,22 @@ int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, 
         write_exact(f, &meta, sizeof(meta)) ||
         write_exact(f, &has_net, sizeof(has_net)) ||
         write_exact(f, &allowed_count, sizeof(allowed_count)) ||
+        write_exact(f, &population_count, sizeof(population_count)) ||
         write_exact(f, opt->allowed_coords, opt->allowed_count * sizeof(*opt->allowed_coords)) ||
         write_exact(f, opt->parent.limit, sizeof(opt->parent.limit)) ||
         write_exact(f, opt->parent.state, volume * sizeof(*opt->parent.state)) ||
         write_exact(f, opt->best.limit, sizeof(opt->best.limit)) ||
         write_exact(f, opt->best.state, volume * sizeof(*opt->best.state)) ||
         write_exact(f, &best_metrics, sizeof(best_metrics))) status = -1;
+    if (!status) {
+        for (size_t i = 0; i < opt->population_count; ++i) {
+            if (write_exact(f, opt->population[i].limit, sizeof(opt->population[i].limit)) ||
+                write_exact(f, opt->population[i].state, volume * sizeof(*opt->population[i].state))) {
+                status = -1;
+                break;
+            }
+        }
+    }
     if (!status && has_net && net_save(f, opt->net)) status = -1;
     if (!status && fflush(f)) status = -1;
     if (!status && fsync(fileno(f))) status = -1;
@@ -187,12 +200,14 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
     CheckpointEvaluation best_metrics;
     uint8_t has_net = 0U;
     uint64_t allowed_count = 0U;
+    uint64_t population_count = 0U;
     int status = -1;
     if (read_exact(f, magic, sizeof(magic)) || memcmp(magic, checkpoint_magic, sizeof(magic)) ||
         read_exact(f, &version, sizeof(version)) || version != CHECKPOINT_VERSION ||
         read_exact(f, &stored_settings, sizeof(stored_settings)) ||
         read_exact(f, &meta, sizeof(meta)) || read_exact(f, &has_net, sizeof(has_net)) ||
-        read_exact(f, &allowed_count, sizeof(allowed_count))) {
+        read_exact(f, &allowed_count, sizeof(allowed_count)) ||
+        read_exact(f, &population_count, sizeof(population_count))) {
         if (error && error_size) (void)snprintf(error, error_size, "'%s' is not a supported FissionOpt checkpoint", path);
         goto done;
     }
@@ -201,12 +216,14 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         if (error && error_size) (void)snprintf(error, error_size, "checkpoint contains invalid settings: %s", validation);
         goto done;
     }
-    if (has_net > 1U || meta.heuristic > (uint8_t)HEURISTIC_VNS ||
+    const bool is_mga = (Heuristic)meta.heuristic == HEURISTIC_MGA;
+    if (has_net > 1U || meta.heuristic > (uint8_t)HEURISTIC_ALNS ||
         (bool)has_net != ((Heuristic)meta.heuristic == HEURISTIC_MLP && stored_settings.use_neural_net) ||
-        meta.vns_shake_pending > 1U || meta.vns_neighborhood < 1 ||
+        population_count != (is_mga ? FISSION_MGA_POPULATION : 0U) ||
         !isfinite(meta.sa_temperature) || meta.sa_temperature < 0.0 ||
         !isfinite(meta.sa_initial_temperature) || meta.sa_initial_temperature < 0.0 ||
-        ((Heuristic)meta.heuristic == HEURISTIC_SA &&
+        (((Heuristic)meta.heuristic == HEURISTIC_SA ||
+            (Heuristic)meta.heuristic == HEURISTIC_ALNS) &&
             (meta.sa_temperature <= 0.0 || meta.sa_initial_temperature <= 0.0)) ||
         meta.loss_pos >= FISSION_LOSS_HISTORY || meta.loss_count > FISSION_LOSS_HISTORY ||
         (meta.rng_inc & 1U) == 0U || meta.n_episode < 0 || meta.n_stage < -2 || meta.n_stage > 32 ||
@@ -220,6 +237,18 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         if (error && error_size) (void)snprintf(error, error_size, "checkpoint metadata is inconsistent or invalid");
         goto done;
     }
+    for (size_t i = 0; i < FISSION_ALNS_DESTROY_OPERATORS; ++i) {
+        if (!isfinite(meta.alns_destroy_weights[i]) || meta.alns_destroy_weights[i] <= 0.0) {
+            if (error && error_size) (void)snprintf(error, error_size, "checkpoint ALNS destroy weights are invalid");
+            goto done;
+        }
+    }
+    for (size_t i = 0; i < FISSION_ALNS_REPAIR_OPERATORS; ++i) {
+        if (!isfinite(meta.alns_repair_weights[i]) || meta.alns_repair_weights[i] <= 0.0) {
+            if (error && error_size) (void)snprintf(error, error_size, "checkpoint ALNS repair weights are invalid");
+            goto done;
+        }
+    }
     for (size_t i = 0; i < FISSION_LOSS_HISTORY; ++i) {
         if (!isfinite(meta.loss_history[i])) {
             if (error && error_size) (void)snprintf(error, error_size, "checkpoint loss history is invalid");
@@ -227,12 +256,12 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         }
     }
     *settings = stored_settings;
-    if (opt_init_heuristic(opt, settings, UINT64_C(5489), (Heuristic)meta.heuristic)) {
+    if (opt_init_heuristic(opt, settings, meta.seed, (Heuristic)meta.heuristic)) {
         if (error && error_size) (void)snprintf(error, error_size, "cannot allocate optimizer while loading checkpoint '%s'", path);
         goto done;
     }
     if (meta.max_converge != opt->max_converge ||
-        (size_t)meta.vns_neighborhood > opt->allowed_count) {
+        population_count != (uint64_t)opt->population_count) {
         if (error && error_size) (void)snprintf(error, error_size, "checkpoint optimizer dimensions or convergence settings are inconsistent");
         opt_destroy(opt);
         goto done;
@@ -299,6 +328,27 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         opt_destroy(opt);
         goto done;
     }
+    for (size_t i = 0; i < opt->population_count; ++i) {
+        if (read_exact(f, opt->population[i].limit, sizeof(opt->population[i].limit)) ||
+            read_exact(f, opt->population[i].state, volume * sizeof(*opt->population[i].state))) {
+            if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' has a truncated MGA population", path);
+            opt_destroy(opt);
+            goto done;
+        }
+        for (size_t j = 0; j < volume; ++j) {
+            if (opt->population[i].state[j] < 0 || opt->population[i].state[j] > TILE_AIR) {
+                if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' contains an invalid MGA tile ID", path);
+                opt_destroy(opt);
+                goto done;
+            }
+        }
+        if (!sample_limits_match(&opt->population[i], settings, volume) ||
+            evaluator_run(&opt->evaluator, opt->population[i].state, &opt->population[i].value)) {
+            if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' contains an invalid MGA population member", path);
+            opt_destroy(opt);
+            goto done;
+        }
+    }
     const double best_metric_values[] = {
         best_metrics.power_mult, best_metrics.heat_mult, best_metrics.cooling,
         best_metrics.heat, best_metrics.net_heat, best_metrics.duty_cycle,
@@ -351,8 +401,8 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
     opt->parent_fitness = meta.parent_fitness;
     opt->inference_failed = meta.inference_failed != 0U;
     opt->best_changed = meta.best_changed != 0U;
-    opt->vns_shake_pending = meta.vns_shake_pending != 0U;
-    opt->vns_neighborhood = meta.vns_neighborhood;
+    memcpy(opt->alns_destroy_weights, meta.alns_destroy_weights, sizeof(opt->alns_destroy_weights));
+    memcpy(opt->alns_repair_weights, meta.alns_repair_weights, sizeof(opt->alns_repair_weights));
     opt->sa_temperature = meta.sa_temperature;
     opt->sa_initial_temperature = meta.sa_initial_temperature;
     opt->sa_stagnation = meta.sa_stagnation;
