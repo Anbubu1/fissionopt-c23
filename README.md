@@ -20,7 +20,7 @@ fissionopt --help
 fissionopt --help --timeout
 ```
 
-The optimizer runs until interrupted or until a configured stop condition is reached. Progress, diagnostics, a readable layer-by-layer preview of the best reactor (including its two-character block-code legend), and the final metrics summary go to stderr. At a stop boundary, FissionOpt writes a checkpoint. The preview prints one `x` slice at a time, with `y` as rows and `z` as columns; the outer casing is not included because the optimizer stores the interior layout. SIGINT and SIGTERM only set a signal flag; the checkpoint is written by the main loop after the current optimizer step has completed.
+The optimizer runs until interrupted or until a configured stop condition is reached. Progress, diagnostics, a readable layer-by-layer preview of the best reactor (including its two-character block-code legend), and the final metrics summary go to stderr. At a stop boundary, FissionOpt writes a checkpoint. The preview prints one `y` slice at a time, with `x` as rows and `z` as columns; the outer casing is not included because the optimizer stores the interior layout. SIGINT and SIGTERM only set a signal flag; the checkpoint is written by the main loop after the current optimizer step has completed.
 
 The checkpoint contains the configuration, current and best samples, optimizer counters and penalties, the PRNG state and shuffled coordinate permutation, and (when enabled) the neural network's coefficients, Adam accumulators, trajectory ring, replay features, and target values. The binary format is versioned but is intended to be resumed by a compatible build of FissionOpt on the same architecture and ABI.
 
