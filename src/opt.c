@@ -93,10 +93,6 @@ static int choose_random_allowed_tile_except(Opt *opt, const Sample *sample, int
     return choices[pcg32_bounded(&opt->rng, (uint32_t)count)];
 }
 
-static int choose_random_allowed_tile(Opt *opt, const Sample *sample, int n_sym, bool include_air) {
-    return choose_random_allowed_tile_except(opt, sample, n_sym, include_air, -1);
-}
-
 static int mutate_fuel_line(Opt *opt, Sample *sample);
 
 /* Initialization deliberately samples by tile family rather than uniformly
@@ -247,23 +243,6 @@ static int update_best(Opt *opt, const Sample *candidate) {
 }
 
 
-static int set_coordinate_tile(Opt *opt, Sample *sample, Coord c, int new_tile) {
-    const int n_sym = get_n_sym(opt, c.x, c.y, c.z);
-    const size_t index = state_index(opt->settings, c.x, c.y, c.z);
-    const int old_tile = sample->state[index];
-    if (old_tile == new_tile) return 1;
-
-    if (old_tile != TILE_AIR) sample->limit[old_tile] += n_sym;
-    if (new_tile != TILE_AIR &&
-        sample->limit[new_tile] >= 0 && sample->limit[new_tile] < n_sym) {
-        if (old_tile != TILE_AIR) sample->limit[old_tile] -= n_sym;
-        return 0;
-    }
-    if (new_tile != TILE_AIR) sample->limit[new_tile] -= n_sym;
-    set_tile_with_sym(opt, sample, c.x, c.y, c.z, new_tile);
-    return 1;
-}
-
 static bool coord_in_box(Coord c, const int lo[3], const int hi[3]) {
     return c.x >= lo[0] && c.x <= hi[0] &&
         c.y >= lo[1] && c.y <= hi[1] &&
@@ -328,91 +307,6 @@ static void update_operator_weight(double *weight, double reward) {
     *weight = 0.90 * *weight + 0.10 * reward;
     if (!isfinite(*weight) || *weight < 0.10) *weight = 0.10;
     if (*weight > 8.0) *weight = 8.0;
-}
-
-static void remove_coordinate(Opt *opt, Sample *sample, Coord c, size_t *removed_count) {
-    const size_t index = state_index(opt->settings, c.x, c.y, c.z);
-    const int old_tile = sample->state[index];
-    if (old_tile == TILE_AIR) return;
-    sample->limit[old_tile] += get_n_sym(opt, c.x, c.y, c.z);
-    set_tile_with_sym(opt, sample, c.x, c.y, c.z, TILE_AIR);
-    if (*removed_count < opt->alns_removed_capacity)
-        opt->alns_removed[(*removed_count)++] = c;
-}
-
-static size_t alns_target_removals(Opt *opt) {
-    const uint64_t interval = (uint64_t)opt->allowed_count * 8U;
-    const double stagnation = interval
-        ? fmin(1.0, (double)opt->sa_stagnation / (double)interval) : 0.0;
-    const size_t base_pct = 5U + (size_t)pcg32_bounded(&opt->rng, 11U); /* 5..15% */
-    const size_t extra_pct = (size_t)floor(stagnation * 15.0 + 0.5);
-    size_t pct = base_pct + extra_pct;
-    if (pct > 30U) pct = 30U;
-    size_t target = (opt->allowed_count * pct + 99U) / 100U;
-    if (!target) target = 1U;
-    if (target > opt->allowed_count) target = opt->allowed_count;
-    return target;
-}
-
-static size_t alns_destroy_random(Opt *opt, Sample *sample) {
-    size_t removed = 0U;
-    const size_t target = alns_target_removals(opt);
-    for (size_t i = opt->allowed_count; i > 1U; --i) {
-        const size_t j = (size_t)pcg32_bounded(&opt->rng, (uint32_t)i);
-        const Coord tmp = opt->allowed_coords[i - 1U];
-        opt->allowed_coords[i - 1U] = opt->allowed_coords[j];
-        opt->allowed_coords[j] = tmp;
-    }
-    for (size_t i = 0; i < opt->allowed_count && removed < target; ++i)
-        remove_coordinate(opt, sample, opt->allowed_coords[i], &removed);
-    return removed;
-}
-
-static size_t alns_destroy_region(Opt *opt, Sample *sample) {
-    const Settings *s = opt->settings;
-    const Coord center = opt->allowed_coords[
-        (size_t)pcg32_bounded(&opt->rng, (uint32_t)opt->allowed_count)];
-    const int rx = 1 + (int)pcg32_bounded(&opt->rng, 2U);
-    const int ry = 1 + (int)pcg32_bounded(&opt->rng, 2U);
-    const int rz = 1 + (int)pcg32_bounded(&opt->rng, 2U);
-    const size_t target = alns_target_removals(opt);
-    size_t removed = 0U;
-
-    for (size_t i = 0; i < opt->allowed_count && removed < target; ++i) {
-        const Coord c = opt->allowed_coords[i];
-        if (abs(c.x - center.x) <= rx && abs(c.y - center.y) <= ry &&
-            abs(c.z - center.z) <= rz)
-            remove_coordinate(opt, sample, c, &removed);
-    }
-    (void)s;
-    if (!removed) return alns_destroy_random(opt, sample);
-    return removed;
-}
-
-static size_t alns_destroy_tile_group(Opt *opt, Sample *sample) {
-    const Settings *s = opt->settings;
-    int selected_tile = TILE_AIR;
-    for (size_t tries = 0; tries < opt->allowed_count; ++tries) {
-        const Coord c = opt->allowed_coords[
-            (size_t)pcg32_bounded(&opt->rng, (uint32_t)opt->allowed_count)];
-        const int tile = sample->state[state_index(s, c.x, c.y, c.z)];
-        if (tile != TILE_AIR) {
-            selected_tile = tile;
-            break;
-        }
-    }
-    if (selected_tile == TILE_AIR) return alns_destroy_random(opt, sample);
-
-    size_t removed = 0U;
-    const size_t target = alns_target_removals(opt);
-    for (size_t i = 0; i < opt->allowed_count && removed < target; ++i) {
-        const Coord c = opt->allowed_coords[i];
-        if (sample->state[state_index(s, c.x, c.y, c.z)] == selected_tile &&
-            pcg32_bounded(&opt->rng, 3U) != 0U)
-            remove_coordinate(opt, sample, c, &removed);
-    }
-    if (!removed) return alns_destroy_random(opt, sample);
-    return removed;
 }
 
 static bool coordinate_in_bounds(const Settings *s, int x, int y, int z) {
@@ -517,7 +411,7 @@ static int mutate_cluster(Opt *opt, Sample *sample) {
    Prefer cooler candidates whose local activation conditions match the
    evaluator's adjacency rules, while retaining a random fallback for sites
    that do not match one of the guided normal-cooler patterns. */
-static size_t alns_guided_candidates(Opt *opt, const Sample *sample, Coord c,
+static size_t guided_cooler_candidates(Opt *opt, const Sample *sample, Coord c,
     int *candidates, size_t capacity);
 
 static int mutate_cooler(Opt *opt, Sample *sample) {
@@ -544,7 +438,7 @@ static int mutate_cooler(Opt *opt, Sample *sample) {
     int choices[TILE_CELL];
     int count = 0;
     int guided[16];
-    const size_t guided_count = alns_guided_candidates(opt, sample, c,
+    const size_t guided_count = guided_cooler_candidates(opt, sample, c,
         guided, sizeof(guided) / sizeof(guided[0]));
     for (size_t i = 0U; i < guided_count; ++i) {
         const int base_tile = guided[i];
@@ -730,91 +624,7 @@ static void adapt_search_temperature(Opt *opt, double target_acceptance) {
     opt->sa_window_accepted = 0U;
 }
 
-/* Remove a fuel-cell/moderator ray as one structural unit. The evaluator
-   grants a fuel-cell multiplier only when another cell is visible through a
-   contiguous moderator run, so removing these pieces independently is a
-   poor destroy move. */
-static size_t alns_destroy_fuel_line(Opt *opt, Sample *sample) {
-    const Settings *s = opt->settings;
-    Coord seed = {0, 0, 0};
-    bool found = false;
-    for (size_t tries = 0; tries < opt->allowed_count; ++tries) {
-        const Coord c = opt->allowed_coords[
-            (size_t)pcg32_bounded(&opt->rng, (uint32_t)opt->allowed_count)];
-        if (sample->state[state_index(s, c.x, c.y, c.z)] == TILE_CELL) {
-            seed = c;
-            found = true;
-            break;
-        }
-    }
-    if (!found) return alns_destroy_random(opt, sample);
-
-    size_t removed = 0U;
-    remove_coordinate(opt, sample, seed, &removed);
-    static const int dx[6] = {-1, 1, 0, 0, 0, 0};
-    static const int dy[6] = {0, 0, -1, 1, 0, 0};
-    static const int dz[6] = {0, 0, 0, 0, -1, 1};
-    for (int direction = 0; direction < 6; ++direction) {
-        int x = seed.x, y = seed.y, z = seed.z;
-        for (int distance = 1; distance <= FISSION_NEUTRON_REACH + 1; ++distance) {
-            x += dx[direction];
-            y += dy[direction];
-            z += dz[direction];
-            if (!coordinate_in_bounds(s, x, y, z)) break;
-            const int tile = sample->state[state_index(s, x, y, z)];
-            if (tile == TILE_MODERATOR) {
-                remove_coordinate(opt, sample, (Coord){x, y, z}, &removed);
-                continue;
-            }
-            if (tile == TILE_CELL) remove_coordinate(opt, sample,
-                (Coord){x, y, z}, &removed);
-            break;
-        }
-    }
-    return removed ? removed : alns_destroy_random(opt, sample);
-}
-
-/* Destroy a local group of cooling blocks independently of their exact tile
-   subtype. This lets repair reconsider cooler choice and adjacency together,
-   instead of preserving a potentially unproductive cooler arrangement. */
-static size_t alns_destroy_cooler_cluster(Opt *opt, Sample *sample) {
-    const Settings *s = opt->settings;
-    size_t seed_index = SIZE_MAX;
-    size_t seen = 0U;
-    for (size_t i = 0; i < opt->allowed_count; ++i) {
-        const Coord c = opt->allowed_coords[i];
-        const int tile = sample->state[state_index(s, c.x, c.y, c.z)];
-        if (tile >= TILE_CELL) continue;
-        ++seen;
-        if ((size_t)pcg32_bounded(&opt->rng, (uint32_t)seen) == 0U) seed_index = i;
-    }
-    if (seed_index == SIZE_MAX) return alns_destroy_random(opt, sample);
-
-    const Coord center = opt->allowed_coords[seed_index];
-    const size_t target = alns_target_removals(opt);
-    size_t removed = 0U;
-    for (size_t i = 0; i < opt->allowed_count && removed < target; ++i) {
-        const Coord c = opt->allowed_coords[i];
-        if (abs(c.x - center.x) > 1 || abs(c.y - center.y) > 1 ||
-            abs(c.z - center.z) > 1) continue;
-        const int tile = sample->state[state_index(s, c.x, c.y, c.z)];
-        if (tile < TILE_CELL) remove_coordinate(opt, sample, c, &removed);
-    }
-    if (!removed) return alns_destroy_random(opt, sample);
-    return removed;
-}
-
-static int alns_repair_random(Opt *opt, Sample *sample, size_t removed_count) {
-    for (size_t i = 0; i < removed_count; ++i) {
-        const Coord c = opt->alns_removed[i];
-        const int n_sym = get_n_sym(opt, c.x, c.y, c.z);
-        const int tile = choose_random_allowed_tile(opt, sample, n_sym, false);
-        if (tile >= 0 && !set_coordinate_tile(opt, sample, c, tile)) return -1;
-    }
-    return evaluate_sample(opt, sample);
-}
-
-static int append_repair_candidate(Opt *opt, const Sample *sample, Coord c,
+static int append_guided_tile_candidate(Opt *opt, const Sample *sample, Coord c,
         int tile, int *candidates, size_t *count, size_t capacity) {
     if (*count >= capacity || tile < 0 || tile >= TILE_COUNT) return 0;
     for (size_t i = 0; i < *count; ++i) if (candidates[i] == tile) return 0;
@@ -836,12 +646,12 @@ static bool has_adjacent_tile(const Opt *opt, const Sample *sample, Coord c, int
     return false;
 }
 
-static size_t alns_guided_candidates(Opt *opt, const Sample *sample, Coord c,
+static size_t guided_cooler_candidates(Opt *opt, const Sample *sample, Coord c,
         int *candidates, size_t capacity) {
     size_t count = 0U;
-    (void)append_repair_candidate(opt, sample, c, TILE_CELL,
+    (void)append_guided_tile_candidate(opt, sample, c, TILE_CELL,
         candidates, &count, capacity);
-    (void)append_repair_candidate(opt, sample, c, TILE_MODERATOR,
+    (void)append_guided_tile_candidate(opt, sample, c, TILE_MODERATOR,
         candidates, &count, capacity);
 
     const bool near_cell = has_adjacent_tile(opt, sample, c, TILE_CELL);
@@ -859,225 +669,41 @@ static size_t alns_guided_candidates(Opt *opt, const Sample *sample, Coord c,
        Normal coolers are used here so this operator does not introduce the
        separate accessibility requirement of the active variants. */
     if (near_cell) {
-        (void)append_repair_candidate(opt, sample, c, TILE_WATER,
+        (void)append_guided_tile_candidate(opt, sample, c, TILE_WATER,
             candidates, &count, capacity);
-        (void)append_repair_candidate(opt, sample, c, TILE_REDSTONE,
+        (void)append_guided_tile_candidate(opt, sample, c, TILE_REDSTONE,
             candidates, &count, capacity);
-        (void)append_repair_candidate(opt, sample, c, TILE_CRYOTHEUM,
+        (void)append_guided_tile_candidate(opt, sample, c, TILE_CRYOTHEUM,
             candidates, &count, capacity);
     }
     if (near_moderator) {
-        (void)append_repair_candidate(opt, sample, c, TILE_QUARTZ,
+        (void)append_guided_tile_candidate(opt, sample, c, TILE_QUARTZ,
             candidates, &count, capacity);
-        (void)append_repair_candidate(opt, sample, c, TILE_GLOWSTONE,
+        (void)append_guided_tile_candidate(opt, sample, c, TILE_GLOWSTONE,
             candidates, &count, capacity);
-        (void)append_repair_candidate(opt, sample, c, TILE_MAGNESIUM,
+        (void)append_guided_tile_candidate(opt, sample, c, TILE_MAGNESIUM,
             candidates, &count, capacity);
     }
     if (casing > 0) {
-        (void)append_repair_candidate(opt, sample, c, TILE_LAPIS,
+        (void)append_guided_tile_candidate(opt, sample, c, TILE_LAPIS,
             candidates, &count, capacity);
-        (void)append_repair_candidate(opt, sample, c, TILE_MAGNESIUM,
+        (void)append_guided_tile_candidate(opt, sample, c, TILE_MAGNESIUM,
             candidates, &count, capacity);
         if (casing >= 3)
-            (void)append_repair_candidate(opt, sample, c, TILE_ENDERIUM,
+            (void)append_guided_tile_candidate(opt, sample, c, TILE_ENDERIUM,
                 candidates, &count, capacity);
     }
     if (near_water && near_redstone)
-        (void)append_repair_candidate(opt, sample, c, TILE_GOLD,
+        (void)append_guided_tile_candidate(opt, sample, c, TILE_GOLD,
             candidates, &count, capacity);
     if (count == 2U && !near_cell && !near_moderator && casing == 0) {
-        (void)append_repair_candidate(opt, sample, c, TILE_WATER,
+        (void)append_guided_tile_candidate(opt, sample, c, TILE_WATER,
             candidates, &count, capacity);
-        (void)append_repair_candidate(opt, sample, c, TILE_QUARTZ,
+        (void)append_guided_tile_candidate(opt, sample, c, TILE_QUARTZ,
             candidates, &count, capacity);
     }
     return count;
 }
-
-static int alns_repair_greedy(Opt *opt, Sample *sample, size_t removed_count,
-        bool *improved_global) {
-    enum { MAX_REPAIR_CANDIDATES = 8, MAX_GUIDED_EVALUATIONS = 20,
-           MAX_GUIDED_POSITIONS = 8 };
-    Sample *trial = &opt->children[1];
-    size_t evaluations = 0U;
-    size_t positions = removed_count < MAX_GUIDED_POSITIONS
-        ? removed_count : MAX_GUIDED_POSITIONS;
-    if (positions == 0U) return 0;
-
-    /* Visit a random subset of removed orbits. A hard evaluation budget keeps
-       ALNS from spending dozens of full reactor evaluations on every step. */
-    const size_t offset = (size_t)pcg32_bounded(&opt->rng, (uint32_t)removed_count);
-    for (size_t p = 0; p < positions && evaluations < MAX_GUIDED_EVALUATIONS; ++p) {
-        const Coord c = opt->alns_removed[(offset + p) % removed_count];
-        if (sample->state[state_index(opt->settings, c.x, c.y, c.z)] != TILE_AIR) continue;
-        int candidates[MAX_REPAIR_CANDIDATES];
-        const size_t candidate_count = alns_guided_candidates(opt, sample, c,
-            candidates, MAX_REPAIR_CANDIDATES);
-        double best_fitness = heuristic_fitness(opt, sample);
-        bool found = false;
-        for (size_t j = 0; j < candidate_count && evaluations < MAX_GUIDED_EVALUATIONS; ++j) {
-            if (sample_copy(trial, sample, opt->settings)) return -1;
-            if (!set_coordinate_tile(opt, trial, c, candidates[j])) continue;
-            if (evaluate_sample(opt, trial)) return -1;
-            ++evaluations;
-            const int improved_best = update_best(opt, trial);
-            if (improved_best < 0) return -1;
-            if (improved_best) *improved_global = true;
-            const double fitness = heuristic_fitness(opt, trial);
-            if (fitness > best_fitness) {
-                best_fitness = fitness;
-                if (sample_copy(sample, trial, opt->settings)) return -1;
-                found = true;
-            }
-        }
-        (void)found;
-    }
-    return 0;
-}
-
-/* Regret repair compares the best and second-best placements at several
-   removed positions. It commits the position whose second-best alternative
-   is most damaging, which helps reserve scarce, high-value placements for
-   the coordinates where they matter most. The full-evaluation budget is
-   deliberately bounded because each trial evaluates the entire reactor. */
-static int alns_repair_regret(Opt *opt, Sample *sample, size_t removed_count,
-        bool *improved_global) {
-    enum { MAX_REPAIR_CANDIDATES = 8, MAX_POSITIONS = 3,
-           MAX_GUIDED_EVALUATIONS = 20 };
-    Sample *trial = &opt->children[1];
-    if (!removed_count) return 0;
-
-    size_t evaluations = 0U;
-    const size_t positions = removed_count < MAX_POSITIONS
-        ? removed_count : MAX_POSITIONS;
-    const size_t offset = (size_t)pcg32_bounded(&opt->rng, (uint32_t)removed_count);
-    size_t chosen_removed_index = SIZE_MAX;
-    int chosen_tile = -1;
-    double greatest_regret = -INFINITY;
-
-    for (size_t p = 0; p < positions && evaluations < MAX_GUIDED_EVALUATIONS; ++p) {
-        const size_t removed_index = (offset + p) % removed_count;
-        const Coord c = opt->alns_removed[removed_index];
-        if (sample->state[state_index(opt->settings, c.x, c.y, c.z)] != TILE_AIR)
-            continue;
-
-        int candidates[MAX_REPAIR_CANDIDATES];
-        const size_t candidate_count = alns_guided_candidates(opt, sample, c,
-            candidates, MAX_REPAIR_CANDIDATES);
-        const double base_fitness = heuristic_fitness(opt, sample);
-        double best_fitness = -INFINITY;
-        double second_fitness = -INFINITY;
-        int best_tile = -1;
-        for (size_t j = 0; j < candidate_count &&
-                evaluations < MAX_GUIDED_EVALUATIONS; ++j) {
-            if (sample_copy(trial, sample, opt->settings)) return -1;
-            if (!set_coordinate_tile(opt, trial, c, candidates[j])) continue;
-            if (evaluate_sample(opt, trial)) return -1;
-            ++evaluations;
-            const int improved = update_best(opt, trial);
-            if (improved < 0) return -1;
-            if (improved) *improved_global = true;
-            const double fitness = heuristic_fitness(opt, trial);
-            if (fitness > best_fitness) {
-                second_fitness = best_fitness;
-                best_fitness = fitness;
-                best_tile = candidates[j];
-            } else if (fitness > second_fitness) {
-                second_fitness = fitness;
-            }
-        }
-        if (best_tile < 0 || best_fitness <= base_fitness) continue;
-        const double alternative = isfinite(second_fitness)
-            ? second_fitness : base_fitness;
-        const double regret = best_fitness - alternative;
-        if (regret > greatest_regret) {
-            greatest_regret = regret;
-            chosen_removed_index = removed_index;
-            chosen_tile = best_tile;
-        }
-    }
-
-    if (chosen_removed_index != SIZE_MAX) {
-        const Coord c = opt->alns_removed[chosen_removed_index];
-        if (!set_coordinate_tile(opt, sample, c, chosen_tile)) return -1;
-        if (evaluate_sample(opt, sample)) return -1;
-        const int improved = update_best(opt, sample);
-        if (improved < 0) return -1;
-        if (improved) *improved_global = true;
-    }
-    return 0;
-}
-
-/* Reconstruct a coherent fuel-cell line. A pair of cells separated by zero or
-   more contiguous moderators is evaluated as a single move, which allows the
-   search to cross the plateaus that defeat single-block greedy repair. */
-static int alns_repair_fuel_lines(Opt *opt, Sample *sample, size_t removed_count,
-        bool *improved_global) {
-    enum { MAX_LINE_TRIALS = 24 };
-    const Settings *s = opt->settings;
-    Sample *trial = &opt->children[1];
-    Sample *best_trial = &opt->children[2];
-    const double base_fitness = heuristic_fitness(opt, sample);
-    double best_fitness = base_fitness;
-    bool found = false;
-    size_t trials = 0U;
-    static const int dx[6] = {-1, 1, 0, 0, 0, 0};
-    static const int dy[6] = {0, 0, -1, 1, 0, 0};
-    static const int dz[6] = {0, 0, 0, 0, -1, 1};
-
-    if (!removed_count) return 0;
-    const size_t offset = (size_t)pcg32_bounded(&opt->rng, (uint32_t)removed_count);
-    for (size_t p = 0; p < removed_count && trials < MAX_LINE_TRIALS; ++p) {
-        const Coord start = opt->alns_removed[(offset + p) % removed_count];
-        if (sample->state[state_index(s, start.x, start.y, start.z)] != TILE_AIR) continue;
-        for (int direction = 0; direction < 6 && trials < MAX_LINE_TRIALS; ++direction) {
-            for (int distance = 1; distance <= FISSION_NEUTRON_REACH + 1 &&
-                    trials < MAX_LINE_TRIALS; ++distance) {
-                const int end_x = start.x + dx[direction] * distance;
-                const int end_y = start.y + dy[direction] * distance;
-                const int end_z = start.z + dz[direction] * distance;
-                if (!coordinate_in_bounds(s, end_x, end_y, end_z)) break;
-
-                if (sample_copy(trial, sample, s)) return -1;
-                bool valid = set_coordinate_tile(opt, trial, start, TILE_CELL) != 0;
-                for (int step = 1; valid && step < distance; ++step) {
-                    const Coord middle = {
-                        start.x + dx[direction] * step,
-                        start.y + dy[direction] * step,
-                        start.z + dz[direction] * step
-                    };
-                    const int tile = trial->state[state_index(s, middle.x, middle.y, middle.z)];
-                    if (tile == TILE_AIR) valid = set_coordinate_tile(opt, trial,
-                        middle, TILE_MODERATOR) != 0;
-                    else if (tile != TILE_MODERATOR) valid = false;
-                }
-                if (valid) {
-                    const Coord end = {end_x, end_y, end_z};
-                    const int tile = trial->state[state_index(s, end_x, end_y, end_z)];
-                    if (tile == TILE_AIR) valid = set_coordinate_tile(opt, trial,
-                        end, TILE_CELL) != 0;
-                    else if (tile != TILE_CELL) valid = false;
-                }
-                if (!valid) continue;
-                if (evaluate_sample(opt, trial)) return -1;
-                ++trials;
-                const int improved = update_best(opt, trial);
-                if (improved < 0) return -1;
-                if (improved) *improved_global = true;
-                const double fitness = heuristic_fitness(opt, trial);
-                if (fitness > best_fitness) {
-                    best_fitness = fitness;
-                    if (sample_copy(best_trial, trial, s)) return -1;
-                    found = true;
-                }
-            }
-        }
-    }
-    if (found && sample_copy(sample, best_trial, s)) return -1;
-    return 0;
-}
-
 
 static double mga_sample_distance(const Opt *opt, const Sample *a, const Sample *b) {
     double different = 0.0;
@@ -1264,67 +890,6 @@ static int calibrate_sa_temperature(Opt *opt) {
     return 0;
 }
 
-static int calibrate_alns_temperature(Opt *opt) {
-    enum { CALIBRATION_SAMPLES =
-        FISSION_ALNS_DESTROY_OPERATORS * FISSION_ALNS_REPAIR_OPERATORS };
-    double drops[CALIBRATION_SAMPLES];
-    size_t drop_count = 0U;
-    Sample *candidate = &opt->children[0];
-
-    /* Sample every destroy/repair pairing once. ALNS moves can be much larger
-       than SA mutations, so calibrate against the actual ruin-and-recreate
-       operators used during search. */
-    for (size_t i = 0; i < CALIBRATION_SAMPLES; ++i) {
-        if (sample_copy(candidate, &opt->parent, opt->settings)) return -1;
-        const size_t destroy_operator = i / FISSION_ALNS_REPAIR_OPERATORS;
-        const size_t repair_operator = i % FISSION_ALNS_REPAIR_OPERATORS;
-        size_t removed = 0U;
-        switch (destroy_operator) {
-            case 0U: removed = alns_destroy_random(opt, candidate); break;
-            case 1U: removed = alns_destroy_region(opt, candidate); break;
-            case 2U: removed = alns_destroy_tile_group(opt, candidate); break;
-            case 3U: removed = alns_destroy_fuel_line(opt, candidate); break;
-            case 4U: removed = alns_destroy_cooler_cluster(opt, candidate); break;
-            default: return -1;
-        }
-
-        if (repair_operator == 0U) {
-            if (alns_repair_random(opt, candidate, removed)) return -1;
-        } else {
-            if (evaluate_sample(opt, candidate)) return -1;
-            bool ignored_improvement = false;
-            if (repair_operator == 1U) {
-                if (alns_repair_greedy(opt, candidate, removed,
-                        &ignored_improvement)) return -1;
-            } else if (repair_operator == 2U) {
-                if (alns_repair_fuel_lines(opt, candidate, removed,
-                        &ignored_improvement)) return -1;
-            } else if (repair_operator == 3U) {
-                if (alns_repair_regret(opt, candidate, removed,
-                        &ignored_improvement)) return -1;
-            }
-        }
-        const int improved = update_best(opt, candidate);
-        if (improved < 0) return -1;
-        const double candidate_fitness = heuristic_fitness(opt, candidate);
-        if (candidate_fitness < opt->parent_fitness)
-            drops[drop_count++] = opt->parent_fitness - candidate_fitness;
-    }
-
-    double typical_drop = 0.01 * (1.0 + fabs(opt->parent_fitness));
-    if (drop_count) {
-        qsort(drops, drop_count, sizeof(drops[0]), compare_double);
-        typical_drop = drops[drop_count / 2U];
-    }
-    /* Start with roughly 50% acceptance for a typical ruin-and-repair loss. */
-    opt->sa_initial_temperature = typical_drop / 0.6931471805599453;
-    if (!isfinite(opt->sa_initial_temperature) || opt->sa_initial_temperature < 1e-12)
-        opt->sa_initial_temperature = 1e-6 * (1.0 + fabs(opt->parent_fitness));
-    opt->sa_temperature = opt->sa_initial_temperature;
-    opt->sa_stagnation = 0U;
-    return 0;
-}
-
 int opt_init(Opt *opt, const Settings *settings, uint64_t seed) {
     return opt_init_heuristic(opt, settings, seed, HEURISTIC_MLP);
 }
@@ -1354,10 +919,6 @@ int opt_init_heuristic(Opt *opt, const Settings *settings, uint64_t seed, Heuris
     for (int i = 0; i < FISSION_N_CHILDREN; ++i) if (sample_init(&opt->children[i], settings)) goto fail;
     const int cap = volume < 343U ? (int)volume : 343;
     opt->max_converge = cap * 16;
-    for (size_t i = 0; i < FISSION_ALNS_DESTROY_OPERATORS; ++i)
-        opt->alns_destroy_weights[i] = 1.0;
-    for (size_t i = 0; i < FISSION_ALNS_REPAIR_OPERATORS; ++i)
-        opt->alns_repair_weights[i] = 1.0;
     for (size_t i = 0; i < FISSION_SA_OPERATORS; ++i)
         opt->sa_operator_weights[i] = 1.0;
     opt->best_changed = true;
@@ -1436,10 +997,6 @@ int opt_init_heuristic(Opt *opt, const Settings *settings, uint64_t seed, Heuris
         }
         if (sample_copy(&opt->parent, &opt->population[elite], settings)) goto fail;
         opt->parent_fitness = elite_fitness;
-    } else if (heuristic == HEURISTIC_ALNS) {
-        opt->alns_removed_capacity = opt->allowed_count;
-        opt->alns_removed = malloc(opt->alns_removed_capacity * sizeof(*opt->alns_removed));
-        if (!opt->alns_removed) goto fail;
     } else if (heuristic == HEURISTIC_TABU) {
         opt->tabu_capacity = opt->allowed_count;
         opt->tabu_tile = malloc(opt->tabu_capacity * sizeof(*opt->tabu_tile));
@@ -1450,7 +1007,6 @@ int opt_init_heuristic(Opt *opt, const Settings *settings, uint64_t seed, Heuris
     }
 
     if (heuristic == HEURISTIC_SA && calibrate_sa_temperature(opt)) goto fail;
-    if (heuristic == HEURISTIC_ALNS && calibrate_alns_temperature(opt)) goto fail;
     return 0;
 fail:
     opt_destroy(opt);
@@ -1463,7 +1019,6 @@ void opt_destroy(Opt *opt) {
     for (size_t i = 0; i < opt->population_count; ++i)
         sample_destroy(&opt->population[i]);
     free(opt->population);
-    free(opt->alns_removed);
     free(opt->tabu_tile);
     free(opt->tabu_until);
     for (int i = 0; i < FISSION_N_CHILDREN; ++i) sample_destroy(&opt->children[i]);
@@ -1862,105 +1417,12 @@ static int opt_step_tabu(Opt *opt) {
     return 0;
 }
 
-static int opt_step_alns(Opt *opt) {
-    Sample *candidate = &opt->children[0];
-    if (sample_copy(candidate, &opt->parent, opt->settings)) return -1;
-
-    const size_t destroy_operator = weighted_choice(opt,
-        opt->alns_destroy_weights, FISSION_ALNS_DESTROY_OPERATORS);
-    const size_t repair_operator = weighted_choice(opt,
-        opt->alns_repair_weights, FISSION_ALNS_REPAIR_OPERATORS);
-    size_t removed_count = 0U;
-    switch (destroy_operator) {
-        case 0U: removed_count = alns_destroy_random(opt, candidate); break;
-        case 1U: removed_count = alns_destroy_region(opt, candidate); break;
-        case 2U: removed_count = alns_destroy_tile_group(opt, candidate); break;
-        case 3U: removed_count = alns_destroy_fuel_line(opt, candidate); break;
-        case 4U: removed_count = alns_destroy_cooler_cluster(opt, candidate); break;
-        default: return -1;
-    }
-
-    bool improved_global = false;
-    if (repair_operator == 0U) {
-        /* Random repair performs its own final evaluation. */
-        if (alns_repair_random(opt, candidate, removed_count)) return -1;
-    } else {
-        /* Guided and structural repair compare candidate placements against
-           the post-destroy layout, so evaluate that layout exactly once. */
-        if (evaluate_sample(opt, candidate)) return -1;
-        if (repair_operator == 1U) {
-            if (alns_repair_greedy(opt, candidate, removed_count,
-                    &improved_global)) return -1;
-        } else if (repair_operator == 2U) {
-            if (alns_repair_fuel_lines(opt, candidate, removed_count,
-                    &improved_global)) return -1;
-        } else if (repair_operator == 3U) {
-            if (alns_repair_regret(opt, candidate, removed_count,
-                    &improved_global)) return -1;
-        } else {
-            return -1;
-        }
-    }
-
-    const int improved = update_best(opt, candidate);
-    if (improved < 0) return -1;
-    if (improved) improved_global = true;
-    if (improved_global) opt->sa_stagnation = 0U;
-    else if (opt->sa_stagnation != UINT64_MAX) ++opt->sa_stagnation;
-
-    const double candidate_fitness = heuristic_fitness(opt, candidate);
-    const double delta = candidate_fitness - opt->parent_fitness;
-    bool accept = delta >= 0.0;
-    if (!accept && opt->sa_temperature > 0.0) {
-        const double probability = exp(delta / opt->sa_temperature);
-        accept = pcg32_unit(&opt->rng) < probability;
-    }
-    if (accept) {
-        swap_samples(&opt->parent, candidate);
-        opt->parent_fitness = candidate_fitness;
-    }
-
-    if (opt->sa_window_steps != UINT64_MAX) ++opt->sa_window_steps;
-    if (accept && opt->sa_window_accepted != UINT64_MAX)
-        ++opt->sa_window_accepted;
-    adapt_search_temperature(opt, 0.22);
-
-    const double scale = 1.0 + fabs(opt->parent_fitness);
-    const double relative_gain = delta > 0.0 ? delta / scale : 0.0;
-    const double reward = improved_global ? 8.0 :
-        (delta > 0.0 ? 3.0 + fmin(2.0, relative_gain * 20.0) :
-            (accept ? 1.0 : 0.10));
-    update_operator_weight(&opt->alns_destroy_weights[destroy_operator], reward);
-    update_operator_weight(&opt->alns_repair_weights[repair_operator], reward);
-
-    opt->sa_temperature *= 0.9999;
-    const double temperature_floor = opt->sa_initial_temperature * 1e-8;
-    if (opt->sa_temperature < temperature_floor)
-        opt->sa_temperature = temperature_floor;
-    uint64_t reheating_interval = (uint64_t)opt->allowed_count * 8U;
-    if (reheating_interval < 4096U) reheating_interval = 4096U;
-    if (opt->sa_stagnation >= reheating_interval) {
-        const double reheated = opt->sa_initial_temperature * 0.25;
-        if (opt->sa_temperature < reheated) opt->sa_temperature = reheated;
-        opt->sa_stagnation = 0U;
-        ++opt->n_episode;
-    }
-
-    if (opt->n_iteration < INT32_MAX) ++opt->n_iteration;
-    else opt->n_iteration = 0;
-    if (opt->n_converge < opt->max_converge) ++opt->n_converge;
-    else opt->n_converge = 0;
-    ++opt->total_steps;
-    return 0;
-}
-
 int opt_step(Opt *opt, double *loss_out) {
     if (!opt || !opt->settings) return -1;
     const Settings *s = opt->settings;
     if (loss_out) *loss_out = NAN;
     if (opt->heuristic == HEURISTIC_SA) return opt_step_sa(opt);
     if (opt->heuristic == HEURISTIC_MGA) return opt_step_mga(opt);
-    if (opt->heuristic == HEURISTIC_ALNS) return opt_step_alns(opt);
     if (opt->heuristic == HEURISTIC_TABU) return opt_step_tabu(opt);
 
     if (opt->n_stage == -2) {

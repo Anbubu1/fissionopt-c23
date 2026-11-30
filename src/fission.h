@@ -20,8 +20,7 @@ typedef enum {
     HEURISTIC_MLP = 0,
     HEURISTIC_SA = 1,
     HEURISTIC_MGA = 2,
-    HEURISTIC_ALNS = 3,
-    HEURISTIC_TABU = 4
+    HEURISTIC_TABU = 3
 } Heuristic;
 
 enum {
@@ -40,8 +39,6 @@ enum {
 #define FISSION_LOSS_HISTORY 256
 #define FISSION_MGA_POPULATION 12U
 #define FISSION_SA_OPERATORS 6U
-#define FISSION_ALNS_DESTROY_OPERATORS 5U
-#define FISSION_ALNS_REPAIR_OPERATORS 4U
 #define FISSION_SA_MAX_CALIBRATION_SAMPLES 256
 #define FISSION_SA_MIN_ACCEPTANCE_WINDOW 16
 #define FISSION_SA_MAX_ACCEPTANCE_WINDOW 4096
@@ -122,8 +119,6 @@ typedef struct {
     Net *net;
     Sample *population;
     size_t population_count;
-    Coord *alns_removed;
-    size_t alns_removed_capacity;
     int *tabu_tile;
     uint64_t *tabu_until;
     size_t tabu_capacity;
@@ -141,8 +136,6 @@ typedef struct {
     uint64_t sa_window_steps;
     uint64_t sa_window_accepted;
     double sa_operator_weights[FISSION_SA_OPERATORS];
-    double alns_destroy_weights[FISSION_ALNS_DESTROY_OPERATORS];
-    double alns_repair_weights[FISSION_ALNS_REPAIR_OPERATORS];
 } Opt;
 
 void pcg32_seed(Pcg32 *rng, uint64_t seed, uint64_t sequence);

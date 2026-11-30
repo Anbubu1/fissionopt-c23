@@ -8,7 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#define CHECKPOINT_VERSION 9U
+#define CHECKPOINT_VERSION 10U
 
 static const unsigned char checkpoint_magic[8] = {'F','I','S','S','I','O','N','\0'};
 
@@ -30,8 +30,6 @@ typedef struct {
     uint8_t best_changed;
     uint8_t heuristic;
     uint64_t seed;
-    double alns_destroy_weights[FISSION_ALNS_DESTROY_OPERATORS];
-    double alns_repair_weights[FISSION_ALNS_REPAIR_OPERATORS];
     double sa_temperature;
     double sa_initial_temperature;
     uint64_t sa_stagnation;
@@ -100,8 +98,6 @@ int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, 
     meta.best_changed = (uint8_t)opt->best_changed;
     meta.heuristic = (uint8_t)opt->heuristic;
     meta.seed = opt->seed;
-    memcpy(meta.alns_destroy_weights, opt->alns_destroy_weights, sizeof(meta.alns_destroy_weights));
-    memcpy(meta.alns_repair_weights, opt->alns_repair_weights, sizeof(meta.alns_repair_weights));
     meta.sa_temperature = opt->sa_temperature;
     meta.sa_initial_temperature = opt->sa_initial_temperature;
     meta.sa_stagnation = opt->sa_stagnation;
@@ -235,8 +231,7 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         population_count != (is_mga ? FISSION_MGA_POPULATION : 0U) ||
         !isfinite(meta.sa_temperature) || meta.sa_temperature < 0.0 ||
         !isfinite(meta.sa_initial_temperature) || meta.sa_initial_temperature < 0.0 ||
-        (((Heuristic)meta.heuristic == HEURISTIC_SA ||
-            (Heuristic)meta.heuristic == HEURISTIC_ALNS) &&
+        ((Heuristic)meta.heuristic == HEURISTIC_SA &&
             (meta.sa_temperature <= 0.0 || meta.sa_initial_temperature <= 0.0)) ||
         meta.loss_pos >= FISSION_LOSS_HISTORY || meta.loss_count > FISSION_LOSS_HISTORY ||
         meta.sa_window_steps >= (uint64_t)stored_settings.sa_acceptance_window ||
@@ -251,18 +246,6 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         !isfinite(meta.parent_fitness)) {
         if (error && error_size) (void)snprintf(error, error_size, "checkpoint metadata is inconsistent or invalid");
         goto done;
-    }
-    for (size_t i = 0; i < FISSION_ALNS_DESTROY_OPERATORS; ++i) {
-        if (!isfinite(meta.alns_destroy_weights[i]) || meta.alns_destroy_weights[i] <= 0.0) {
-            if (error && error_size) (void)snprintf(error, error_size, "checkpoint ALNS destroy weights are invalid");
-            goto done;
-        }
-    }
-    for (size_t i = 0; i < FISSION_ALNS_REPAIR_OPERATORS; ++i) {
-        if (!isfinite(meta.alns_repair_weights[i]) || meta.alns_repair_weights[i] <= 0.0) {
-            if (error && error_size) (void)snprintf(error, error_size, "checkpoint ALNS repair weights are invalid");
-            goto done;
-        }
     }
     for (size_t i = 0; i < FISSION_SA_OPERATORS; ++i) {
         if (!isfinite(meta.sa_operator_weights[i]) || meta.sa_operator_weights[i] <= 0.0) {
@@ -431,8 +414,6 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
     opt->parent_fitness = meta.parent_fitness;
     opt->inference_failed = meta.inference_failed != 0U;
     opt->best_changed = meta.best_changed != 0U;
-    memcpy(opt->alns_destroy_weights, meta.alns_destroy_weights, sizeof(opt->alns_destroy_weights));
-    memcpy(opt->alns_repair_weights, meta.alns_repair_weights, sizeof(opt->alns_repair_weights));
     opt->sa_temperature = meta.sa_temperature;
     opt->sa_initial_temperature = meta.sa_initial_temperature;
     opt->sa_stagnation = meta.sa_stagnation;
