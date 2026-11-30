@@ -51,7 +51,7 @@ The objective is `power`, `breeder`, or `efficiency`. Boolean values accept `tru
 | `--state PATH` | Checkpoint output path. Defaults to `fissionopt.state`, or the `--continue` path when resuming. |
 | `--timeout N` | Stop after N seconds at the next completed optimizer step. |
 | `--oom N` | Stop when RSS reaches N MiB at the next completed optimizer step. |
-| `--heuristic NAME` | Select `mlp` (default), `sa`, `mga`, or `tabu`. |
+| `--heuristic NAME` | Select `sa` (default), `mlp`, `mga`, or `tabu`. |
 | `--seed U64` | Set the decimal unsigned 64-bit PRNG seed for a new run (default `5489`). |
 | `--fuel-type NAME` | Override INI fuel power/heat using a named preset. |
 | `--preset NAME` | Override INI cooling rates using `default` (default), `e2e`, or `po3`. |
@@ -63,8 +63,8 @@ Only one of `--ini` and `--continue` may be specified. A checkpoint is written w
 
 `--heuristic` selects the search strategy for a new run:
 
-- `mlp` (default): the existing MLP-guided optimizer. Neural-network guidance is controlled by `[neural_net] use_neural_net` in the INI file.
-- `sa`: simulated annealing, with temperature calibrated using a stratified sample of every neighbourhood operator, adaptive operator weights, a configurable acceptance-rate controller, and periodic reheating after stagnation. Its move portfolio includes single-orbit changes, symmetry-aware swaps, local clusters, fuel-cell/moderator lines, cooler substitutions, and cooler relocation.
+- `sa` (default): simulated annealing, with temperature calibrated using a stratified sample of every neighbourhood operator, adaptive operator weights, a configurable acceptance-rate controller, and periodic reheating after stagnation. Its move portfolio includes single-orbit changes, symmetry-aware swaps, local clusters, fuel-cell/moderator lines, cooler substitutions, and cooler relocation.
+- `mlp`: the MLP-guided optimizer. Neural-network guidance is controlled by `[neural_net] use_neural_net` in the INI file.
 - `mga`: a memetic genetic algorithm. It maintains a population, uses bounded 3-D module crossover across symmetry orbits, selects parents using fitness rank and exact symmetry-weighted layout novelty, adapts mutation strength to diversity/stagnation, and locally refines offspring using the shared structural neighbourhood portfolio. Inventory repair preferentially trims blocks outside an inherited module.
 - `tabu`: short-term-memory Tabu Search. It evaluates a bounded candidate list from the shared structural neighbourhood portfolio, prohibits immediate reversal of changed symmetry-orbit assignments using randomized tabu tenures, and uses an aspiration rule when a tabu move improves the global best. A diversification restart follows prolonged stagnation.
 
