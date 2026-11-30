@@ -181,7 +181,9 @@ int net_load(FILE *stream, Net **out, int n_features);
 /* INI and checkpoint interfaces. */
 int load_ini_file(const char *path, Settings *settings, char *error, size_t error_size);
 int settings_set_fuel_type(Settings *settings, const char *fuel_type, char *error, size_t error_size);
+int settings_set_cooling_preset(Settings *settings, const char *preset, char *error, size_t error_size);
 void print_fuel_types(FILE *stream);
+void print_cooling_presets(FILE *stream);
 void print_ini_template(FILE *stream);
 int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, char *error, size_t error_size);
 int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error, size_t error_size);

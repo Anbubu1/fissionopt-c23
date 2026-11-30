@@ -13,6 +13,28 @@ static const double default_rates[TILE_CELL] = {
     150, 3200, 3000, 4800, 4000, 2800, 7000, 6600, 5400, 6400, 2400, 3600, 2600, 3000, 3600
 };
 
+static const double e2e_rates[TILE_CELL] = {
+    20, 80, 80, 120, 120, 100, 120, 120, 140, 140, 60, 140, 60, 80, 100,
+    50, 1000, 1500, 1750, 2000, 2250, 3500, 3300, 2750, 3250, 1700, 2750, 1125, 1250, 2000
+};
+
+static const double po3_rates[TILE_CELL] = {
+    40, 160, 160, 240, 240, 200, 240, 240, 280, 800, 120, 280, 120, 160, 200,
+    50, 1600, 20000, 4000, 2700, 3200, 3500, 3300, 2700, 3200, 1200, 1800, 1300, 1500, 1800
+};
+
+typedef struct {
+    const char *name;
+    const double *rates;
+    const char *description;
+} CoolingPreset;
+
+static const CoolingPreset cooling_presets[] = {
+    {"default", default_rates, "Default cooling rates"},
+    {"e2e", e2e_rates, "E2E cooling rates"},
+    {"po3", po3_rates, "PO3 cooling rates"}
+};
+
 typedef struct {
     const char *name;
     double power;
@@ -46,6 +68,28 @@ void print_fuel_types(FILE *stream) {
     for (size_t i = 0; i < sizeof(fuel_presets) / sizeof(fuel_presets[0]); ++i) {
         (void)fprintf(stream, "  %-24s %.10g, %.10g\n",
             fuel_presets[i].name, fuel_presets[i].power, fuel_presets[i].heat);
+    }
+}
+
+int settings_set_cooling_preset(Settings *settings, const char *preset, char *error, size_t error_size) {
+    if (!settings || !preset || !preset[0])
+        return 0;
+    for (size_t i = 0; i < sizeof(cooling_presets) / sizeof(cooling_presets[0]); ++i) {
+        if (!strcasecmp(preset, cooling_presets[i].name)) {
+            memcpy(settings->cooling_rates, cooling_presets[i].rates, sizeof(settings->cooling_rates));
+            if (error && error_size) error[0] = '\0';
+            return 0;
+        }
+    }
+    if (error && error_size) (void)snprintf(error, error_size, "unknown cooling preset '%s'", preset);
+    return -1;
+}
+
+void print_cooling_presets(FILE *stream) {
+    if (!stream) return;
+    (void)fputs("Valid cooling presets:\n", stream);
+    for (size_t i = 0; i < sizeof(cooling_presets) / sizeof(cooling_presets[0]); ++i) {
+        (void)fprintf(stream, "  %-8s %s\n", cooling_presets[i].name, cooling_presets[i].description);
     }
 }
 

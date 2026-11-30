@@ -34,7 +34,7 @@ Run `--ini-template` for a fully commented example. The file has four sections:
 
 - `[core]`: interior dimensions, fuel base power/heat, objective, accessibility and heat-neutral constraints, symmetry, and whether to enable the neural-network-guided reinforcement-learning stage.
 - `[limits]`: maximum block counts. `-1` means unlimited; `0` prohibits that block. The 15 normal coolers, 15 active variants, fuel cells, and moderators have separate limits.
-- `[cooling]`: cooling rates in H/t for the 15 normal and 15 active cooler variants.
+- `[cooling]`: cooling rates in H/t for the 15 normal and 15 active cooler variants; a new run replaces these values with `--preset` (default `default`).
 - `[heuristics]`: initialization density and tile-family weights, MGA novelty weight, SA calibration/acceptance settings, and Tabu candidate/tenure settings.
 
 The objective is `power`, `breeder`, or `efficiency`. Boolean values accept `true`/`false`, `yes`/`no`, `on`/`off`, and `1`/`0`.
@@ -53,6 +53,7 @@ The objective is `power`, `breeder`, or `efficiency`. Boolean values accept `tru
 | `--heuristic NAME` | Select `mlp` (default), `sa`, `mga`, or `tabu`. |
 | `--seed U64` | Set the decimal unsigned 64-bit PRNG seed for a new run (default `5489`). |
 | `--fuel-type NAME` | Override INI fuel power/heat using a named preset. |
+| `--preset NAME` | Override INI cooling rates using `default` (default), `e2e`, or `po3`. |
 
 Only one of `--ini` and `--continue` may be specified. A checkpoint is written when timeout, OOM, SIGINT, SIGTERM, or an optimizer error stops the run.
 
@@ -74,6 +75,10 @@ The `[heuristics]` defaults are: initialization occupancy 0.40–0.80, family we
 ## Fuel presets
 
 `--fuel-type NAME` overrides `fuel_base_power` and `fuel_base_heat` after loading the selected INI file. Preset names are lowercase; `Def` is removed, the mod prefix is separated with a hyphen, atomic numbers are prefixed with a hyphen, and terminal `O` is written as `-oxide`. For example, `E2ELECm247O` becomes `e2e-lecm-247-oxide`. An unknown name prints the complete list of valid preset names and their power/heat values. Fuel presets can be used with `--ini`, not `--continue`.
+
+## Cooling-rate presets
+
+`--preset NAME` replaces all 30 passive and active cooler rates from the INI file after it has been loaded. The accepted names are `default`, `e2e`, and `po3`; the default is `default` even when the option is omitted. Consequently, custom `[cooling]` values in the INI file are replaced by the selected preset. Run `--help --preset` to list the valid cooling presets, or `--help --fuel-type` to list every valid fuel preset. Cooling presets can be used with `--ini`, not `--continue`.
 
 ## Benchmark
 

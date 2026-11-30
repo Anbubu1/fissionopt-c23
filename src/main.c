@@ -20,9 +20,11 @@ typedef struct {
     const char *continue_path;
     const char *state_path;
     const char *fuel_type;
+    const char *cooling_preset;
     Heuristic heuristic;
     bool heuristic_set;
     bool fuel_type_set;
+    bool cooling_preset_set;
     bool state_explicit;
     bool timeout_set;
     bool oom_set;
@@ -63,7 +65,9 @@ static void print_help(FILE *stream) {
         "                            available only for deprecated legacy compatibility.\n"
         "      --seed U64           Set the PRNG seed for a new run (default: 5489).\n"
         "      --fuel-type NAME     Override fuel_base_power and fuel_base_heat using\n"
-        "                            a named fuel preset. Invalid names list all presets.\n\n"
+        "                            a named fuel preset. Invalid names list all presets.\n"
+        "      --preset NAME        Override INI cooling rates.\n"
+        "                            Valid presets: default, e2e, po3.\n\n"
         "Output:\n"
         "  Progress, diagnostics, the best layer-by-layer reactor preview, and the\n"
         "  final metrics summary are written to stderr.\n"
@@ -98,6 +102,10 @@ static bool print_option_help(FILE *stream, const char *option) {
         (void)fputs("--seed U64\nSet the 64-bit unsigned PRNG seed for a new run. Defaults to 5489; a checkpoint restores its saved random-generator state.\n", stream);
     } else if (!strcmp(option, "--fuel-type") || !strcmp(option, "fuel-type")) {
         (void)fputs("--fuel-type NAME\nOverride fuel_base_power and fuel_base_heat from the INI configuration with a named fuel preset. Use a listed normalized key such as e2e-lecm-247-oxide.\n", stream);
+        print_fuel_types(stream);
+    } else if (!strcmp(option, "--preset") || !strcmp(option, "preset")) {
+        (void)fputs("--preset NAME\nOverride all 30 cooling rates from the INI configuration.\n", stream);
+        print_cooling_presets(stream);
     } else {
         (void)fprintf(stderr, "error: unknown help option '%s'\nUse --help to list valid options.\n", option);
         return false;
@@ -136,6 +144,14 @@ static bool parse_heuristic(const char *value, Heuristic *out) {
     return true;
 }
 
+static bool parse_cooling_preset(const char *value, const char **out) {
+    if (!strcasecmp(value, "default")) *out = "default";
+    else if (!strcasecmp(value, "e2e")) *out = "e2e";
+    else if (!strcasecmp(value, "po3")) *out = "po3";
+    else return false;
+    return true;
+}
+
 static int parse_cli(int argc, char **argv, CliOptions *options) {
     memset(options, 0, sizeof(*options));
     for (int i = 1; i < argc; ++i) {
@@ -155,10 +171,11 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
         if (!strcmp(arg, "--ini") || !strcmp(arg, "--continue") || !strcmp(arg, "--state") ||
             !strcmp(arg, "--timeout") || !strcmp(arg, "--oom") ||
             !strcmp(arg, "--heuristic") || !strcmp(arg, "--fuel-type") ||
-            !strcmp(arg, "--seed")) {
+            !strcmp(arg, "--preset") || !strcmp(arg, "--seed")) {
             if (i + 1 >= argc) {
                 (void)fprintf(stderr, "error: %s requires a parameter\n", arg);
                 if (!strcmp(arg, "--fuel-type")) print_fuel_types(stderr);
+                else if (!strcmp(arg, "--preset")) print_cooling_presets(stderr);
                 return -1;
             }
             const char *value = argv[++i];
@@ -191,6 +208,13 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
                 }
                 options->fuel_type = value;
                 options->fuel_type_set = true;
+            } else if (!strcmp(arg, "--preset")) {
+                if (options->cooling_preset_set || !parse_cooling_preset(value, &options->cooling_preset)) {
+                    (void)fprintf(stderr, "error: --preset expects default, e2e, or po3 and may only be specified once; got '%s'\n", value);
+                    print_cooling_presets(stderr);
+                    return -1;
+                }
+                options->cooling_preset_set = true;
             } else if (!strcmp(arg, "--seed")) {
                 if (options->seed_set || !parse_u64(value, &options->seed)) {
                     (void)fputs("error: --seed expects one unsigned 64-bit integer in decimal form and may only be specified once\n", stderr);
@@ -217,7 +241,8 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
     }
     if (options->ini_template) {
         if (options->ini_path || options->continue_path || options->state_explicit || options->timeout_set ||
-            options->oom_set || options->heuristic_set || options->fuel_type_set || options->seed_set) {
+            options->oom_set || options->heuristic_set || options->fuel_type_set ||
+            options->cooling_preset_set || options->seed_set) {
             (void)fputs("error: --ini-template cannot be combined with other options\n", stderr);
             return -1;
         }
@@ -233,6 +258,11 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
     }
     if (options->fuel_type_set && !options->ini_path) {
         (void)fputs("error: --fuel-type can only override a selected INI configuration, not a checkpoint\n", stderr);
+        return -1;
+    }
+    if (options->cooling_preset_set && !options->ini_path) {
+        (void)fputs("error: --preset can only override a selected INI configuration, not a checkpoint\n", stderr);
+        print_cooling_presets(stderr);
         return -1;
     }
     if (!options->state_explicit) {
@@ -432,6 +462,11 @@ int main(int argc, char **argv) {
     } else {
         if (load_ini_file(cli.ini_path, &settings, error, sizeof(error))) {
             (void)fprintf(stderr, "error: %s\n", error);
+            return 2;
+        }
+        if (settings_set_cooling_preset(&settings, cli.cooling_preset, error, sizeof(error))) {
+            (void)fprintf(stderr, "error: %s\n", error);
+            print_cooling_presets(stderr);
             return 2;
         }
         if (cli.fuel_type_set && settings_set_fuel_type(&settings, cli.fuel_type, error, sizeof(error))) {
