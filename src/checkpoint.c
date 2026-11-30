@@ -82,7 +82,7 @@ int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, 
     }
 
     const uint32_t version = CHECKPOINT_VERSION;
-    const uint8_t has_net = opt->net != NULL;
+    const uint8_t has_net = opt->net != nullptr;
     const uint64_t allowed_count = (uint64_t)opt->allowed_count;
     const uint64_t population_count = (uint64_t)opt->population_count;
     CheckpointMeta meta;
@@ -390,7 +390,7 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
     if (has_net) {
         const int expected_features = (int)net_feature_count(opt->net);
         net_destroy(opt->net);
-        opt->net = NULL;
+        opt->net = nullptr;
         if (net_load(f, &opt->net, expected_features) || net_configure_map(opt->net, settings)) {
             if (error && error_size) (void)snprintf(error, error_size, "cannot restore neural network model or feature map from checkpoint '%s'", path);
             opt_destroy(opt);

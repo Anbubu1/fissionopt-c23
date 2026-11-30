@@ -60,7 +60,7 @@ static void set_error(IniContext *ctx, const char *section, const char *name, co
 
 static bool parse_int(const char *value, int *out) {
     errno = 0;
-    char *end = NULL;
+    char *end = nullptr;
     const long x = strtol(value, &end, 10);
     if (errno || end == value || *end != '\0' || x < INT32_MIN || x > INT32_MAX) return false;
     *out = (int)x;
@@ -69,7 +69,7 @@ static bool parse_int(const char *value, int *out) {
 
 static bool parse_double(const char *value, double *out) {
     errno = 0;
-    char *end = NULL;
+    char *end = nullptr;
     const double x = strtod(value, &end);
     if (errno || end == value || *end != '\0' || !isfinite(x)) return false;
     *out = x;

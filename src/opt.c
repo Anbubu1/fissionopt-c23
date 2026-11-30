@@ -865,7 +865,7 @@ static int calibrate_sa_temperature(Opt *opt) {
         const int move_samples = base_samples + ((int)move < remainder ? 1 : 0);
         for (int sample_index = 0; sample_index < move_samples; ++sample_index) {
             if (sample_copy(candidate, &opt->parent, opt->settings)) return -1;
-            if (!apply_search_move(opt, candidate, move, NULL)) continue;
+            if (!apply_search_move(opt, candidate, move, nullptr)) continue;
             if (evaluate_sample(opt, candidate)) return -1;
             const int improved_best = update_best(opt, candidate);
             if (improved_best < 0) return -1;
@@ -982,7 +982,7 @@ int opt_init_heuristic(Opt *opt, const Settings *settings, uint64_t seed, Heuris
             }
             const size_t move = (size_t)pcg32_bounded(&opt->rng,
                 FISSION_SA_OPERATORS);
-            (void)apply_search_move(opt, &opt->population[i], move, NULL);
+            (void)apply_search_move(opt, &opt->population[i], move, nullptr);
             if (evaluate_sample(opt, &opt->population[i])) goto fail;
             if (update_best(opt, &opt->population[i]) < 0) goto fail;
         }
@@ -1155,7 +1155,7 @@ static int opt_step_mga(Opt *opt) {
     /* Add one coordinated proposal after the ordinary point mutations. */
     const size_t structural_move = (size_t)pcg32_bounded(&opt->rng,
         FISSION_SA_OPERATORS);
-    (void)apply_search_move(opt, offspring, structural_move, NULL);
+    (void)apply_search_move(opt, offspring, structural_move, nullptr);
     if (evaluate_sample(opt, offspring)) return -1;
 
     bool improved_global = false;
@@ -1321,7 +1321,7 @@ static int opt_step_tabu(Opt *opt) {
         const size_t move = attempt < FISSION_SA_OPERATORS
             ? candidate_moves[attempt]
             : (size_t)pcg32_bounded(&opt->rng, FISSION_SA_OPERATORS);
-        if (!apply_search_move(opt, candidate, move, NULL)) continue;
+        if (!apply_search_move(opt, candidate, move, nullptr)) continue;
         if (evaluate_sample(opt, candidate)) return -1;
 
         const int improved = update_best(opt, candidate);
@@ -1398,7 +1398,7 @@ static int opt_step_tabu(Opt *opt) {
         for (size_t i = 0U; i < diversification_moves; ++i) {
             const size_t move = weighted_choice(opt, opt->sa_operator_weights,
                 FISSION_SA_OPERATORS);
-            (void)apply_search_move(opt, &opt->parent, move, NULL);
+            (void)apply_search_move(opt, &opt->parent, move, nullptr);
         }
         if (evaluate_sample(opt, &opt->parent)) return -1;
         const int improved = update_best(opt, &opt->parent);

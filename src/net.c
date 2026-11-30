@@ -242,14 +242,14 @@ static int pool_reserve(Net *net, size_t need) {
 }
 
 static Net *net_alloc(int n_features) {
-    if (n_features <= 0) return NULL;
+    if (n_features <= 0) return nullptr;
     Net *net = calloc(1U, sizeof(*net));
-    if (!net) return NULL;
+    if (!net) return nullptr;
     net->n_features = n_features;
     net->m_corrector = 1.0;
     net->r_corrector = 1.0;
     net->layout = make_layout((size_t)n_features);
-    if (net->layout.total > (size_t)INT32_MAX) { free(net); return NULL; }
+    if (net->layout.total > (size_t)INT32_MAX) { free(net); return nullptr; }
     net->n_coefficients = (int)net->layout.total;
     net->coefficients = calloc(net->layout.total, sizeof(*net->coefficients));
     net->moment1 = calloc(net->layout.total, sizeof(*net->moment1));
@@ -258,14 +258,14 @@ static Net *net_alloc(int n_features) {
     net->features = calloc((size_t)n_features, sizeof(*net->features));
     if (!net->coefficients || !net->moment1 || !net->moment2 || !net->gradient || !net->features) {
         net_destroy(net);
-        return NULL;
+        return nullptr;
     }
     return net;
 }
 
 int net_create(Net **out, int n_features, Pcg32 *rng) {
     if (!out || !rng) return -1;
-    *out = NULL;
+    *out = nullptr;
     Net *net = net_alloc(n_features);
     if (!net) return -1;
     initialize_coefficients(net, rng);
@@ -400,7 +400,7 @@ int net_save(FILE *stream, const Net *net) {
 
 int net_load(FILE *stream, Net **out, int n_features) {
     if (!stream || !out) return -1;
-    *out = NULL;
+    *out = nullptr;
     int stored_features = 0, stored_coefficients = 0, stored_map_size = 0;
     int tile_map[TILE_AIR + 1];
     double m_corrector = 0.0, r_corrector = 0.0;

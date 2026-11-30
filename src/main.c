@@ -107,7 +107,7 @@ static bool print_option_help(FILE *stream, const char *option) {
 
 static bool parse_positive_float(const char *arg, double *out) {
     errno = 0;
-    char *end = NULL;
+    char *end = nullptr;
     const double value = strtod(arg, &end);
     if (errno || end == arg || *end != '\0' || !isfinite(value) || value <= 0.0) return false;
     *out = value;
@@ -119,7 +119,7 @@ static bool parse_u64(const char *arg, uint64_t *out) {
     for (const unsigned char *p = (const unsigned char *)arg; *p; ++p)
         if (*p < (unsigned char)'0' || *p > (unsigned char)'9') return false;
     errno = 0;
-    char *end = NULL;
+    char *end = nullptr;
     const unsigned long long value = strtoull(arg, &end, 10);
     if (errno == ERANGE || end == arg || *end != '\0' ||
         value > (unsigned long long)UINT64_MAX) return false;
@@ -223,7 +223,7 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
         }
         return 1;
     }
-    if ((options->ini_path != NULL) == (options->continue_path != NULL)) {
+    if ((options->ini_path != nullptr) == (options->continue_path != nullptr)) {
         (void)fputs("error: specify exactly one of --ini PATH or --continue PATH\n", stderr);
         return -1;
     }
@@ -400,8 +400,8 @@ static void install_signal_handlers(void) {
     memset(&action, 0, sizeof(action));
     action.sa_handler = signal_handler;
     sigemptyset(&action.sa_mask);
-    (void)sigaction(SIGINT, &action, NULL);
-    (void)sigaction(SIGTERM, &action, NULL);
+    (void)sigaction(SIGINT, &action, nullptr);
+    (void)sigaction(SIGTERM, &action, nullptr);
 }
 
 int main(int argc, char **argv) {
@@ -450,7 +450,7 @@ int main(int argc, char **argv) {
     const double start = monotonic_seconds();
     double last_report = start;
     uint64_t last_report_steps = opt.total_steps;
-    const char *stop_reason = NULL;
+    const char *stop_reason = nullptr;
     int exit_status = 0;
     double last_loss = NAN;
 
