@@ -81,4 +81,4 @@ Run `make benchmark` to execute MLP, SA, MGA, and Tabu Search sequentially with 
 
 ## Other
 
-Release binaries do not contain the -march=native flag during compilation for compatibility. If wanted, compile the project with those flags.
+Release binaries do not contain the `-march=native` flag during compilation for compatibility. If wanted, compile the project with those flags.
