@@ -156,10 +156,24 @@ int evaluator_init(Evaluator *e, const Settings *s) {
     e->visited = calloc(e->volume, sizeof(*e->visited));
     e->is_accessible = calloc(e->volume, sizeof(*e->is_accessible));
     e->stack = malloc(e->volume * sizeof(*e->stack));
+    e->tiles = malloc(e->volume * sizeof(*e->tiles));
+    e->boundary = malloc(e->volume * sizeof(*e->boundary));
     if (!e->mults || !e->rules || !e->is_active || !e->is_moderator_in_line ||
-        !e->visited || !e->is_accessible || !e->stack) {
+        !e->visited || !e->is_accessible || !e->stack || !e->tiles ||
+        !e->boundary) {
         evaluator_destroy(e);
         return -1;
+    }
+
+    for (size_t x = 0U; x < nx; ++x) {
+        for (size_t y = 0U; y < ny; ++y) {
+            const size_t row = (x * ny + y) * nz;
+            const bool edge_xy = x == 0U || x + 1U == nx || y == 0U || y + 1U == ny;
+            for (size_t z = 0U; z < nz; ++z) {
+                if (edge_xy || z == 0U || z + 1U == nz)
+                    e->boundary[e->boundary_count++] = row + z;
+            }
+        }
     }
 
     const size_t neighbor_mask_limit = 64U * 1024U * 1024U;
@@ -203,6 +217,8 @@ void evaluator_destroy(Evaluator *e) {
     free(e->visited);
     free(e->is_accessible);
     free(e->stack);
+    free(e->tiles);
+    free(e->boundary);
     free(e->neighbor_masks);
     memset(e, 0, sizeof(*e));
 }
@@ -312,7 +328,6 @@ static inline void accessibility_enqueue(Evaluator *e, int compatible,
     }
 
     e->visited[index] = tag;
-    /* Accessibility is final as soon as a compatible cooler is enqueued. */
     if (tile == compatible) e->is_accessible[index] = 1U;
     e->stack[(*tail)++] = index;
     if (e->accessibility_profile_enabled) {
@@ -356,7 +371,6 @@ static void accessibility_seed_boundary(Evaluator *e, int compatible,
     }
 }
 
-/* The mask path has no per-cell branch selecting a different traversal method. */
 static void accessibility_flood_fill_masked(Evaluator *e, int compatible,
         unsigned char tag, int type_index, size_t plane, size_t sz,
         size_t *tail) {
@@ -386,7 +400,6 @@ static void accessibility_flood_fill_masked(Evaluator *e, int compatible,
     }
 }
 
-/* Arithmetic fallback for volumes where allocating the mask table is unsuitable. */
 static void accessibility_flood_fill_arithmetic(Evaluator *e, int compatible,
         unsigned char tag, int type_index, size_t plane, size_t sy, size_t sz,
         size_t *tail) {
@@ -429,7 +442,7 @@ static void accessibility_flood_fill_arithmetic(Evaluator *e, int compatible,
     }
 }
 
-static void compute_cooler_accessibility(Evaluator *e) {
+static void compute_cooler_accessibility_reference(Evaluator *e) {
     unsigned char present[FISSION_ACTIVE_COOLER_TYPES] = {0U};
     const size_t sx = (size_t)e->size_x;
     const size_t sy = (size_t)e->size_y;
@@ -437,7 +450,6 @@ static void compute_cooler_accessibility(Evaluator *e) {
     const size_t plane = sy * sz;
 
     memset(e->is_accessible, 0, e->volume * sizeof(*e->is_accessible));
-    /* Each active cooler type gets a distinct nonzero visitation tag. */
     memset(e->visited, 0, e->volume * sizeof(*e->visited));
 
     for (size_t i = 0U; i < e->volume; ++i) {
@@ -446,7 +458,6 @@ static void compute_cooler_accessibility(Evaluator *e) {
             present[tile - TILE_ACTIVE_BASE] = 1U;
     }
 
-    /* Select the traversal implementation once, outside all BFS cell loops. */
     if (e->neighbor_masks) {
         for (int type = 0; type < FISSION_ACTIVE_COOLER_TYPES; ++type) {
             if (!present[type]) continue;
@@ -469,6 +480,70 @@ static void compute_cooler_accessibility(Evaluator *e) {
             accessibility_flood_fill_arithmetic(e, compatible, tag, type,
                 plane, sy, sz, &tail);
         }
+    }
+}
+
+#define ACCESS_VISITED UINT8_C(0x80)
+
+static void compute_cooler_accessibility(Evaluator *e) {
+    if (e->accessibility_profile_enabled || !e->neighbor_masks) {
+        compute_cooler_accessibility_reference(e);
+        return;
+    }
+
+    const size_t volume = e->volume;
+    const size_t sz = (size_t)e->size_z;
+    const size_t plane = (size_t)e->size_y * sz;
+    const int *restrict state = e->state;
+    uint8_t *restrict tiles = e->tiles;
+    size_t *restrict stack = e->stack;
+    unsigned char *restrict accessible = e->is_accessible;
+    const uint8_t *restrict masks = e->neighbor_masks;
+    const size_t *restrict boundary = e->boundary;
+    const size_t boundary_count = e->boundary_count;
+    size_t count[FISSION_ACTIVE_COOLER_TYPES] = {0U};
+
+    memset(accessible, 0, volume * sizeof(*accessible));
+    for (size_t i = 0U; i < volume; ++i) {
+        const int tile = state[i];
+        tiles[i] = (uint8_t)tile;
+        if (tile >= TILE_ACTIVE_BASE && tile < TILE_CELL)
+            ++count[tile - TILE_ACTIVE_BASE];
+    }
+
+    for (int type = 0; type < FISSION_ACTIVE_COOLER_TYPES; ++type) {
+        if (!count[type]) continue;
+        const uint8_t compatible = (uint8_t)(TILE_ACTIVE_BASE + type);
+        size_t remaining = count[type];
+        size_t tail = 0U;
+
+#define ACCESS_ENQUEUE(n) do { \
+            const size_t n_ = (n); \
+            const uint8_t t_ = tiles[n_]; \
+            if (t_ == (uint8_t)TILE_AIR || t_ == compatible) { \
+                tiles[n_] = (uint8_t)(t_ | ACCESS_VISITED); \
+                stack[tail++] = n_; \
+                if (t_ == compatible) { accessible[n_] = 1U; --remaining; } \
+            } \
+        } while (0)
+
+        for (size_t k = 0U; k < boundary_count; ++k)
+            ACCESS_ENQUEUE(boundary[k]);
+
+        for (size_t head = 0U; head < tail && remaining != 0U; ) {
+            const size_t i = stack[head++];
+            const uint8_t mask = masks[i];
+            if (mask & ACCESS_NEG_X) ACCESS_ENQUEUE(i - plane);
+            if (mask & ACCESS_POS_X) ACCESS_ENQUEUE(i + plane);
+            if (mask & ACCESS_NEG_Y) ACCESS_ENQUEUE(i - sz);
+            if (mask & ACCESS_POS_Y) ACCESS_ENQUEUE(i + sz);
+            if (mask & ACCESS_NEG_Z) ACCESS_ENQUEUE(i - 1U);
+            if (mask & ACCESS_POS_Z) ACCESS_ENQUEUE(i + 1U);
+        }
+#undef ACCESS_ENQUEUE
+
+        for (size_t k = 0U; k < tail; ++k)
+            tiles[stack[k]] &= (uint8_t)~ACCESS_VISITED;
     }
 }
 

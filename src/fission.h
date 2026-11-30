@@ -120,8 +120,11 @@ typedef struct {
     unsigned char *is_moderator_in_line;
     unsigned char *visited;
     unsigned char *is_accessible;
+    uint8_t *tiles;
+    size_t *boundary;
+    size_t boundary_count;
     size_t *stack;
-    uint8_t *neighbor_masks; /* Optional six-bit valid-neighbour mask per cell. */
+    uint8_t *neighbor_masks;
     bool accessibility_profile_enabled;
     CoolerAccessibilityStats accessibility_stats;
     const int *state;
