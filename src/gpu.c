@@ -30,6 +30,7 @@ enum {
     CL_TRUE = 1,
     CL_DEVICE_EXTENSIONS = 0x1030,
     CL_DEVICE_NAME = 0x102B,
+    CL_DEVICE_QUEUE_PROPERTIES = 0x102A,
     CL_PROGRAM_BUILD_LOG = 0x1183,
     CL_PROFILING_COMMAND_START = 0x1282,
     CL_PROFILING_COMMAND_END = 0x1283
@@ -39,6 +40,7 @@ enum {
 #define CL_MEM_READ_WRITE (UINT64_C(1) << 0U)
 #define CL_MEM_WRITE_ONLY (UINT64_C(1) << 1U)
 #define CL_MEM_READ_ONLY  (UINT64_C(1) << 2U)
+#define CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE (UINT64_C(1) << 0U)
 #define CL_QUEUE_PROFILING_ENABLE (UINT64_C(1) << 1U)
 #define GPU_REDUCE_LOCAL_SIZE 64U
 
@@ -71,6 +73,7 @@ typedef struct {
     cl_int (*GetEventProfilingInfo)(cl_event, cl_uint, size_t, void *, size_t *);
     cl_int (*ReleaseEvent)(cl_event);
     cl_int (*Finish)(cl_command_queue);
+    cl_int (*WaitForEvents)(cl_uint, const cl_event *);
     cl_int (*ReleaseMemObject)(cl_mem);
     cl_int (*ReleaseKernel)(cl_kernel);
     cl_int (*ReleaseProgram)(cl_program);
@@ -79,14 +82,12 @@ typedef struct {
 } OpenCLApi;
 
 enum {
-    GPU_STATE = 0,
-    GPU_ACCESSIBLE,
+    GPU_INPUT = 0,
     GPU_MULTS,
     GPU_RULES,
     GPU_ACTIVE,
     GPU_MODERATOR_LINE,
-    GPU_INVALID,
-    GPU_METRICS,
+    GPU_OUTPUT,
     GPU_RATES,
     GPU_PARTIALS,
     GPU_BUFFER_COUNT
@@ -105,8 +106,7 @@ enum {
 };
 
 enum {
-    PROFILE_WRITE_STATE = 0,
-    PROFILE_WRITE_ACCESSIBLE,
+    PROFILE_WRITE_INPUT = 0,
     PROFILE_WRITE_RATES,
     PROFILE_INIT_LINE,
     PROFILE_STAGE1,
@@ -116,8 +116,7 @@ enum {
     PROFILE_STAGE5,
     PROFILE_REDUCE_PARTIAL,
     PROFILE_REDUCE_FINAL,
-    PROFILE_READ_METRICS,
-    PROFILE_READ_INVALID,
+    PROFILE_READ_OUTPUT,
     PROFILE_QUEUE_WAIT,
     PROFILE_SLOT_COUNT
 };
@@ -141,9 +140,17 @@ struct GpuBackend {
     size_t capacity_partial_count;
     bool rates_uploaded;
     bool profile_enabled;
+    bool out_of_order;
+    void *host_input;
+    void *host_output;
+    size_t host_input_capacity;
+    size_t host_output_capacity;
     uint64_t profile_ns[PROFILE_SLOT_COUNT];
     uint64_t profile_calls[PROFILE_SLOT_COUNT];
     uint64_t profile_batches;
+    uint64_t profile_candidates;
+    size_t profile_min_batch;
+    size_t profile_max_batch;
     char device_name[128];
 };
 
@@ -213,7 +220,8 @@ static const char opencl_source[] =
 static const char opencl_source_stage1[] =
     "__kernel void stage1(__global const int *s,__global const int *accessible,"
       "__global int *mults,__global int *rules,__global int *active,"
-      "__global int *line,int sx,int sy,int sz,int ensure_accessible,ulong volume){"
+      "__global int *line,int sx,int sy,int sz,int ensure_accessible,ulong volume,"
+      "ulong access_offset){"
       "size_t gid=get_global_id(0);size_t base=(gid/(size_t)volume)*(size_t)volume;"
       "size_t i=gid-base;int z=(int)(i%(size_t)sz);"
       "size_t q=i/(size_t)sz;int y=(int)(q%(size_t)sy);int x=(int)(q/(size_t)sy);"
@@ -227,7 +235,7 @@ static const char opencl_source_stage1[] =
       "mult_direction(s,line,base,x,y,z,0,0,1,sx,sy,sz);}"
       "mults[gid]=mult;active[gid]=0;"
       "if(tile<TILE_ACTIVE_BASE)rules[gid]=tile;"
-      "else if(tile<TILE_CELL)rules[gid]=(!ensure_accessible||accessible[gid])?tile-TILE_ACTIVE_BASE:-1;"
+      "else if(tile<TILE_CELL)rules[gid]=(!ensure_accessible||accessible[access_offset+gid])?tile-TILE_ACTIVE_BASE:-1;"
       "else rules[gid]=-1;}\n"
     "__kernel void stage2(__global const int *s,__global const int *mults,"
       "__global const int *rules,__global int *active,int sx,int sy,int sz,ulong volume){"
@@ -279,7 +287,7 @@ static const char opencl_source_stage3[] =
 static const char opencl_source_stage5[] =
     "__kernel void stage5(__global const int *s,__global const int *mults,"
       "__global const int *rules,__global int *active,__global const int *line,"
-      "__global int *invalid,int sx,int sy,int sz,ulong volume){"
+      "__global int *invalid,int sx,int sy,int sz,ulong volume,ulong invalid_offset){"
       "size_t gid=get_global_id(0);size_t base=(gid/(size_t)volume)*(size_t)volume;"
       "size_t i=gid-base;int z=(int)(i%(size_t)sz);size_t q=i/(size_t)sz;"
       "int y=(int)(q%(size_t)sy);int x=(int)(q/(size_t)sy);int t=s[gid];"
@@ -287,8 +295,8 @@ static const char opencl_source_stage5[] =
       "if(t==TILE_MODERATOR){int m=mult_at(mults,base,x-1,y,z,sx,sy,sz)+"
       "mult_at(mults,base,x+1,y,z,sx,sy,sz)+mult_at(mults,base,x,y-1,z,sx,sy,sz)+"
       "mult_at(mults,base,x,y+1,z,sx,sy,sz)+mult_at(mults,base,x,y,z-1,sx,sy,sz)+"
-      "mult_at(mults,base,x,y,z+1,sx,sy,sz);invalid[gid]=(m==0&&!line[gid]);}"
-      "else if(t<TILE_CELL)invalid[gid]=!active[gid];else invalid[gid]=0;}\n"
+      "mult_at(mults,base,x,y,z+1,sx,sy,sz);invalid[invalid_offset+gid]=(m==0&&!line[gid]);}"
+      "else if(t<TILE_CELL)invalid[invalid_offset+gid]=!active[gid];else invalid[invalid_offset+gid]=0;}\n"
     "__attribute__((reqd_work_group_size(64,1,1)))\n"
     "__kernel void reduce_partial(__global const int *s,__global const int *mults,"
       "__global const int *active,__global const double *rates,"
@@ -321,14 +329,23 @@ static const char opencl_source_stage5[] =
       "barrier(CLK_LOCAL_MEM_FENCE);}"
       "if(lane==0U){size_t out=group*4U;partials[out]=lp[0];"
       "partials[out+1U]=lh[0];partials[out+2U]=lc[0];partials[out+3U]=lb[0];}}\n"
+    "__attribute__((reqd_work_group_size(64,1,1)))\n"
     "__kernel void reduce_finalize(__global const double *partials,"
       "__global double *metrics,ulong groups_per_candidate){"
-      "size_t candidate=get_global_id(0);double p=0.0,h=0.0,c=0.0,b=0.0;"
+      "size_t candidate=get_group_id(0),lane=get_local_id(0);"
       "size_t base=candidate*(size_t)groups_per_candidate*4U;"
-      "for(size_t g=0;g<(size_t)groups_per_candidate;++g){size_t i=base+g*4U;"
+      "double p=0.0,h=0.0,c=0.0,b=0.0;"
+      "for(size_t g=lane;g<(size_t)groups_per_candidate;g+=64U){size_t i=base+g*4U;"
       "p+=partials[i];h+=partials[i+1U];c+=partials[i+2U];b+=partials[i+3U];}"
-      "metrics[candidate*4U]=p;metrics[candidate*4U+1U]=h;"
-      "metrics[candidate*4U+2U]=c;metrics[candidate*4U+3U]=b;}\n";
+      "__local double lp[64],lh[64],lc[64],lb[64];"
+      "lp[lane]=p;lh[lane]=h;lc[lane]=c;lb[lane]=b;"
+      "barrier(CLK_LOCAL_MEM_FENCE);"
+      "for(size_t stride=32U;stride>0U;stride>>=1U){"
+      "if(lane<stride){lp[lane]+=lp[lane+stride];lh[lane]+=lh[lane+stride];"
+      "lc[lane]+=lc[lane+stride];lb[lane]+=lb[lane+stride];}"
+      "barrier(CLK_LOCAL_MEM_FENCE);}"
+      "if(lane==0U){metrics[candidate*4U]=lp[0];metrics[candidate*4U+1U]=lh[0];"
+      "metrics[candidate*4U+2U]=lc[0];metrics[candidate*4U+3U]=lb[0];}}\n";
 
 static void set_error(char *error, size_t size, const char *format, ...) {
     if (!error || !size) return;
@@ -353,13 +370,13 @@ static uint64_t monotonic_ns(void) {
     return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
 }
 
-static void remember_event(PendingEvent *events, size_t *event_count,
+static int remember_event(PendingEvent *events, size_t *event_count,
         cl_event event, size_t slot) {
-    if (event && *event_count < 16U) {
-        events[*event_count].event = event;
-        events[*event_count].slot = slot;
-        ++*event_count;
-    }
+    if (!event || *event_count >= 16U) return -1;
+    events[*event_count].event = event;
+    events[*event_count].slot = slot;
+    ++*event_count;
+    return 0;
 }
 
 static void collect_events(struct GpuBackend *backend, PendingEvent *events,
@@ -382,15 +399,20 @@ static void collect_events(struct GpuBackend *backend, PendingEvent *events,
 
 static void print_profile(const struct GpuBackend *backend) {
     static const char *const names[PROFILE_SLOT_COUNT] = {
-        "upload_state", "upload_accessibility", "upload_rates", "init_line",
-        "stage1", "stage2", "stage3", "stage4", "stage5",
-        "reduce_partial", "reduce_finalize", "download_metrics",
-        "download_invalid", "host_finish_wait"
+        "upload_input", "upload_rates", "init_line", "stage1", "stage2",
+        "stage3", "stage4", "stage5", "reduce_partial", "reduce_finalize",
+        "download_output", "host_output_wait"
     };
     if (!backend->profile_enabled || backend->profile_batches == 0U) return;
-    (void)fprintf(stderr, "GPU profile: device=%s batches=%" PRIu64 "\n",
+    const double average_batch = backend->profile_batches
+        ? (double)backend->profile_candidates / (double)backend->profile_batches : 0.0;
+    (void)fprintf(stderr,
+        "GPU profile: device=%s queue=%s batches=%" PRIu64
+        " candidates=%" PRIu64 " avg_batch=%.2f min_batch=%zu max_batch=%zu\n",
         backend->device_name[0] ? backend->device_name : "OpenCL GPU",
-        backend->profile_batches);
+        backend->out_of_order ? "out-of-order" : "in-order",
+        backend->profile_batches, backend->profile_candidates, average_batch,
+        backend->profile_min_batch, backend->profile_max_batch);
     for (size_t i = 0U; i < PROFILE_SLOT_COUNT; ++i) {
         if (backend->profile_calls[i] == 0U) continue;
         const double total_ms = (double)backend->profile_ns[i] / 1000000.0;
@@ -402,8 +424,9 @@ static void print_profile(const struct GpuBackend *backend) {
     }
 }
 
-static void release_buffers(struct GpuBackend *backend) {
+static void release_dynamic_buffers(struct GpuBackend *backend) {
     for (size_t i = 0U; i < GPU_BUFFER_COUNT; ++i) {
+        if (i == GPU_RATES) continue;
         if (backend->buffers[i]) {
             (void)backend->api.ReleaseMemObject(backend->buffers[i]);
             backend->buffers[i] = nullptr;
@@ -412,6 +435,14 @@ static void release_buffers(struct GpuBackend *backend) {
     backend->capacity_total = 0U;
     backend->capacity_batch = 0U;
     backend->capacity_partial_count = 0U;
+}
+
+static void release_buffers(struct GpuBackend *backend) {
+    release_dynamic_buffers(backend);
+    if (backend->buffers[GPU_RATES]) {
+        (void)backend->api.ReleaseMemObject(backend->buffers[GPU_RATES]);
+        backend->buffers[GPU_RATES] = nullptr;
+    }
     backend->rates_uploaded = false;
 }
 
@@ -428,6 +459,8 @@ void evaluator_gpu_destroy(Evaluator *evaluator) {
     if (backend->queue) (void)backend->api.ReleaseCommandQueue(backend->queue);
     if (backend->context) (void)backend->api.ReleaseContext(backend->context);
     if (backend->library) (void)dlclose(backend->library);
+    free(backend->host_input);
+    free(backend->host_output);
     free(backend);
     evaluator->gpu = nullptr;
 }
@@ -492,6 +525,7 @@ int evaluator_gpu_init(Evaluator *evaluator, char *error, size_t error_size) {
     LOAD_FUNCTION(GetEventProfilingInfo, "clGetEventProfilingInfo");
     LOAD_FUNCTION(ReleaseEvent, "clReleaseEvent");
     LOAD_FUNCTION(Finish, "clFinish");
+    LOAD_FUNCTION(WaitForEvents, "clWaitForEvents");
     LOAD_FUNCTION(ReleaseMemObject, "clReleaseMemObject");
     LOAD_FUNCTION(ReleaseKernel, "clReleaseKernel");
     LOAD_FUNCTION(ReleaseProgram, "clReleaseProgram");
@@ -569,9 +603,17 @@ int evaluator_gpu_init(Evaluator *evaluator, char *error, size_t error_size) {
     const char *profile_env = getenv("FISSIONOPT_GPU_PROFILE");
     backend->profile_enabled = profile_env && profile_env[0] != '\0' &&
         strcmp(profile_env, "0") != 0;
+    cl_ulong supported_queue_properties = 0U;
+    (void)backend->api.GetDeviceInfo(backend->device, CL_DEVICE_QUEUE_PROPERTIES,
+        sizeof(supported_queue_properties), &supported_queue_properties, nullptr);
+    cl_ulong queue_properties = backend->profile_enabled
+        ? CL_QUEUE_PROFILING_ENABLE : 0U;
+    if ((supported_queue_properties & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE) != 0U) {
+        queue_properties |= CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE;
+        backend->out_of_order = true;
+    }
     backend->queue = backend->api.CreateCommandQueue(backend->context,
-        backend->device, backend->profile_enabled ? CL_QUEUE_PROFILING_ENABLE : 0U,
-        &status);
+        backend->device, queue_properties, &status);
     if (!backend->queue || status != CL_SUCCESS) {
         set_error(error, error_size, "OpenCL command-queue creation failed (error %d)", status);
         goto fail;
@@ -654,12 +696,19 @@ static int ensure_buffers(struct GpuBackend *backend, size_t total,
     const size_t wanted_batch = batch > backend->capacity_batch ? batch : backend->capacity_batch;
     const size_t wanted_partial_count = partial_count > backend->capacity_partial_count
         ? partial_count : backend->capacity_partial_count;
-    if (wanted_total > SIZE_MAX / sizeof(int) ||
+    if (wanted_total > SIZE_MAX / (2U * sizeof(int)) ||
         wanted_batch > SIZE_MAX / (4U * sizeof(double)) ||
         wanted_partial_count > SIZE_MAX / (4U * sizeof(double))) {
         set_error(error, error_size, "OpenCL buffer size overflow");
         return -1;
     }
+    const size_t input_bytes = wanted_total * 2U * sizeof(int);
+    const size_t metrics_bytes = wanted_batch * 4U * sizeof(double);
+    if (wanted_total > (SIZE_MAX - metrics_bytes) / sizeof(int)) {
+        set_error(error, error_size, "OpenCL output buffer size overflow");
+        return -1;
+    }
+    const size_t output_bytes = metrics_bytes + wanted_total * sizeof(int);
 
     cl_mem fresh[GPU_BUFFER_COUNT] = {nullptr};
     cl_int status = CL_SUCCESS;
@@ -670,21 +719,26 @@ static int ensure_buffers(struct GpuBackend *backend, size_t total,
         goto fail; \
     } \
 } while (0)
-    NEW_BUFFER(GPU_STATE, CL_MEM_READ_ONLY, wanted_total * sizeof(int));
-    NEW_BUFFER(GPU_ACCESSIBLE, CL_MEM_READ_ONLY, wanted_total * sizeof(int));
+    NEW_BUFFER(GPU_INPUT, CL_MEM_READ_ONLY, input_bytes);
     NEW_BUFFER(GPU_MULTS, CL_MEM_READ_WRITE, wanted_total * sizeof(int));
     NEW_BUFFER(GPU_RULES, CL_MEM_READ_WRITE, wanted_total * sizeof(int));
     NEW_BUFFER(GPU_ACTIVE, CL_MEM_READ_WRITE, wanted_total * sizeof(int));
     NEW_BUFFER(GPU_MODERATOR_LINE, CL_MEM_READ_WRITE, wanted_total * sizeof(int));
-    NEW_BUFFER(GPU_INVALID, CL_MEM_WRITE_ONLY, wanted_total * sizeof(int));
-    NEW_BUFFER(GPU_METRICS, CL_MEM_WRITE_ONLY, wanted_batch * 4U * sizeof(double));
-    NEW_BUFFER(GPU_RATES, CL_MEM_READ_ONLY, TILE_CELL * sizeof(double));
+    NEW_BUFFER(GPU_OUTPUT, CL_MEM_READ_WRITE, output_bytes);
+    if (!backend->buffers[GPU_RATES])
+        NEW_BUFFER(GPU_RATES, CL_MEM_READ_ONLY, TILE_CELL * sizeof(double));
     NEW_BUFFER(GPU_PARTIALS, CL_MEM_READ_WRITE,
         wanted_partial_count * 4U * sizeof(double));
 #undef NEW_BUFFER
 
-    release_buffers(backend);
-    for (size_t i = 0U; i < GPU_BUFFER_COUNT; ++i) backend->buffers[i] = fresh[i];
+    release_dynamic_buffers(backend);
+    for (size_t i = 0U; i < GPU_BUFFER_COUNT; ++i) {
+        if (i == GPU_RATES) {
+            if (fresh[i]) backend->buffers[i] = fresh[i];
+            continue;
+        }
+        backend->buffers[i] = fresh[i];
+    }
     backend->capacity_total = wanted_total;
     backend->capacity_batch = wanted_batch;
     backend->capacity_partial_count = wanted_partial_count;
@@ -694,6 +748,29 @@ fail:
     for (size_t i = 0U; i < GPU_BUFFER_COUNT; ++i)
         if (fresh[i]) (void)backend->api.ReleaseMemObject(fresh[i]);
     return -1;
+}
+
+static int ensure_host_staging(struct GpuBackend *backend, size_t input_bytes,
+        size_t output_bytes, char *error, size_t error_size) {
+    if (input_bytes > backend->host_input_capacity) {
+        void *fresh = realloc(backend->host_input, input_bytes);
+        if (!fresh) {
+            set_error(error, error_size, "host staging allocation for GPU input failed");
+            return -1;
+        }
+        backend->host_input = fresh;
+        backend->host_input_capacity = input_bytes;
+    }
+    if (output_bytes > backend->host_output_capacity) {
+        void *fresh = realloc(backend->host_output, output_bytes);
+        if (!fresh) {
+            set_error(error, error_size, "host staging allocation for GPU output failed");
+            return -1;
+        }
+        backend->host_output = fresh;
+        backend->host_output_capacity = output_bytes;
+    }
+    return 0;
 }
 
 #define SET_ARG(kernel, index, value) do { \
@@ -708,18 +785,24 @@ fail:
 } while (0)
 
 static int enqueue_kernel(struct GpuBackend *backend, size_t kernel_index,
-        size_t global, const size_t *local, PendingEvent *events,
-        size_t *event_count, size_t profile_slot, char *error, size_t error_size) {
+        size_t global, const size_t *local, cl_uint wait_count,
+        const cl_event *wait_list, PendingEvent *events, size_t *event_count,
+        size_t profile_slot, cl_event *event_out, char *error, size_t error_size) {
     cl_event event = nullptr;
     const cl_int status = backend->api.EnqueueNDRangeKernel(backend->queue,
         backend->kernels[kernel_index], 1U, nullptr, &global, local,
-        0U, nullptr, backend->profile_enabled ? &event : nullptr);
+        wait_count, wait_list, &event);
     if (status != CL_SUCCESS) {
         set_error(error, error_size, "OpenCL kernel %zu launch failed (error %d)",
             kernel_index, status);
         return -1;
     }
-    remember_event(events, event_count, event, profile_slot);
+    if (remember_event(events, event_count, event, profile_slot)) {
+        (void)backend->api.ReleaseEvent(event);
+        set_error(error, error_size, "too many OpenCL events in one batch");
+        return -1;
+    }
+    if (event_out) *event_out = event;
     return 0;
 }
 
@@ -738,8 +821,19 @@ int evaluator_gpu_run_batch(Evaluator *evaluator, const int *states,
         return -1;
     }
     const size_t total = count * volume;
-    PendingEvent events[16] = {{nullptr, 0U}};
-    size_t event_count = 0U;
+    if (total > SIZE_MAX / (2U * sizeof(int)) ||
+        count > SIZE_MAX / (8U * sizeof(int)) ||
+        count > SIZE_MAX / (GPU_REDUCE_LOCAL_SIZE)) {
+        set_error(error, error_size, "OpenCL staging buffer size overflow");
+        return -1;
+    }
+    const size_t input_bytes = total * 2U * sizeof(int);
+    const size_t metrics_bytes = count * 4U * sizeof(double);
+    if (total > (SIZE_MAX - metrics_bytes) / sizeof(int)) {
+        set_error(error, error_size, "OpenCL output buffer size overflow");
+        return -1;
+    }
+    const size_t output_bytes = metrics_bytes + total * sizeof(int);
     const size_t groups_per_candidate = volume / GPU_REDUCE_LOCAL_SIZE +
         (volume % GPU_REDUCE_LOCAL_SIZE != 0U ? 1U : 0U);
     if (groups_per_candidate == 0U || count > SIZE_MAX / groups_per_candidate) {
@@ -747,63 +841,76 @@ int evaluator_gpu_run_batch(Evaluator *evaluator, const int *states,
         return -1;
     }
     const size_t partial_count = count * groups_per_candidate;
-    if (partial_count > SIZE_MAX / (GPU_REDUCE_LOCAL_SIZE)) {
+    if (partial_count > SIZE_MAX / GPU_REDUCE_LOCAL_SIZE) {
         set_error(error, error_size, "OpenCL reduction global size overflow");
         return -1;
     }
-    if (ensure_buffers(backend, total, count, volume, error, error_size)) goto fail;
+    if (ensure_buffers(backend, total, count, volume, error, error_size) ||
+        ensure_host_staging(backend, input_bytes, output_bytes, error, error_size))
+        goto fail_no_events;
 
+    memcpy(backend->host_input, states, total * sizeof(int));
+    memcpy((int *)backend->host_input + total, accessible, total * sizeof(int));
+
+    PendingEvent events[16] = {{nullptr, 0U}};
+    size_t event_count = 0U;
+    cl_event input_event = nullptr, rates_event = nullptr;
+    cl_event line_event = nullptr, stage1_event = nullptr;
+    cl_event stage2_event = nullptr, stage3_event = nullptr;
+    cl_event stage4_event = nullptr, stage5_event = nullptr;
+    cl_event partial_event = nullptr, final_event = nullptr;
+    cl_event output_event = nullptr;
     cl_int status = CL_SUCCESS;
-    cl_event event = nullptr;
+
+    status = backend->api.EnqueueWriteBuffer(backend->queue,
+        backend->buffers[GPU_INPUT], CL_FALSE, 0U, input_bytes,
+        backend->host_input, 0U, nullptr, &input_event);
+    if (status != CL_SUCCESS) {
+        set_error(error, error_size, "OpenCL combined input upload failed (error %d)", status);
+        goto fail;
+    }
+    if (remember_event(events, &event_count, input_event, PROFILE_WRITE_INPUT)) {
+        (void)backend->api.ReleaseEvent(input_event);
+        set_error(error, error_size, "too many OpenCL events in one batch");
+        goto fail;
+    }
 
     if (!backend->rates_uploaded) {
         status = backend->api.EnqueueWriteBuffer(backend->queue,
             backend->buffers[GPU_RATES], CL_FALSE, 0U,
             TILE_CELL * sizeof(double), evaluator->settings->cooling_rates,
-            0U, nullptr, backend->profile_enabled ? &event : nullptr);
+            0U, nullptr, &rates_event);
         if (status != CL_SUCCESS) {
             set_error(error, error_size, "OpenCL cooling-rate upload failed (error %d)", status);
             goto fail;
         }
-        remember_event(events, &event_count, event, PROFILE_WRITE_RATES);
+        if (remember_event(events, &event_count, rates_event, PROFILE_WRITE_RATES)) {
+            (void)backend->api.ReleaseEvent(rates_event);
+            set_error(error, error_size, "too many OpenCL events in one batch");
+            goto fail;
+        }
         backend->rates_uploaded = true;
     }
-
-    event = nullptr;
-    status = backend->api.EnqueueWriteBuffer(backend->queue,
-        backend->buffers[GPU_STATE], CL_FALSE, 0U, total * sizeof(int),
-        states, 0U, nullptr, backend->profile_enabled ? &event : nullptr);
-    if (status != CL_SUCCESS) {
-        set_error(error, error_size, "OpenCL state upload failed (error %d)", status);
-        goto fail;
-    }
-    remember_event(events, &event_count, event, PROFILE_WRITE_STATE);
-
-    event = nullptr;
-    status = backend->api.EnqueueWriteBuffer(backend->queue,
-        backend->buffers[GPU_ACCESSIBLE], CL_FALSE, 0U, total * sizeof(int),
-        accessible, 0U, nullptr, backend->profile_enabled ? &event : nullptr);
-    if (status != CL_SUCCESS) {
-        set_error(error, error_size, "OpenCL accessibility upload failed (error %d)", status);
-        goto fail;
-    }
-    remember_event(events, &event_count, event, PROFILE_WRITE_ACCESSIBLE);
 
     const cl_ulong gpu_total = (cl_ulong)total;
     const cl_ulong gpu_volume = (cl_ulong)volume;
     const cl_ulong gpu_groups = (cl_ulong)groups_per_candidate;
+    const cl_ulong gpu_access_offset = (cl_ulong)total;
+    const cl_ulong gpu_invalid_offset = (cl_ulong)(count * 8U);
     const cl_int sx = evaluator->size_x, sy = evaluator->size_y, sz = evaluator->size_z;
     const cl_int ensure_accessible = evaluator->settings->ensure_active_cooler_accessible ? 1 : 0;
+
     {
         cl_kernel current = backend->kernels[KERNEL_INIT_LINE];
         SET_MEM(current, 0U, GPU_MODERATOR_LINE);
         SET_ARG(current, 1U, gpu_total);
-        if (enqueue_kernel(backend, KERNEL_INIT_LINE, total, nullptr, events,
-                &event_count, PROFILE_INIT_LINE, error, error_size)) goto fail;
+        if (enqueue_kernel(backend, KERNEL_INIT_LINE, total, nullptr,
+                0U, nullptr, events, &event_count, PROFILE_INIT_LINE,
+                &line_event, error, error_size)) goto fail;
 
         current = backend->kernels[KERNEL_STAGE1];
-        SET_MEM(current, 0U, GPU_STATE);
-        SET_MEM(current, 1U, GPU_ACCESSIBLE);
+        SET_MEM(current, 0U, GPU_INPUT);
+        SET_MEM(current, 1U, GPU_INPUT);
         SET_MEM(current, 2U, GPU_MULTS);
         SET_MEM(current, 3U, GPU_RULES);
         SET_MEM(current, 4U, GPU_ACTIVE);
@@ -813,11 +920,14 @@ int evaluator_gpu_run_batch(Evaluator *evaluator, const int *states,
         SET_ARG(current, 8U, sz);
         SET_ARG(current, 9U, ensure_accessible);
         SET_ARG(current, 10U, gpu_volume);
-        if (enqueue_kernel(backend, KERNEL_STAGE1, total, nullptr, events,
-                &event_count, PROFILE_STAGE1, error, error_size)) goto fail;
+        SET_ARG(current, 11U, gpu_access_offset);
+        const cl_event stage1_wait[] = {input_event, line_event};
+        if (enqueue_kernel(backend, KERNEL_STAGE1, total, nullptr,
+                2U, stage1_wait, events, &event_count, PROFILE_STAGE1,
+                &stage1_event, error, error_size)) goto fail;
 
         current = backend->kernels[KERNEL_STAGE2];
-        SET_MEM(current, 0U, GPU_STATE);
+        SET_MEM(current, 0U, GPU_INPUT);
         SET_MEM(current, 1U, GPU_MULTS);
         SET_MEM(current, 2U, GPU_RULES);
         SET_MEM(current, 3U, GPU_ACTIVE);
@@ -825,47 +935,52 @@ int evaluator_gpu_run_batch(Evaluator *evaluator, const int *states,
         SET_ARG(current, 5U, sy);
         SET_ARG(current, 6U, sz);
         SET_ARG(current, 7U, gpu_volume);
-        if (enqueue_kernel(backend, KERNEL_STAGE2, total, nullptr, events,
-                &event_count, PROFILE_STAGE2, error, error_size)) goto fail;
+        if (enqueue_kernel(backend, KERNEL_STAGE2, total, nullptr,
+                1U, &stage1_event, events, &event_count, PROFILE_STAGE2,
+                &stage2_event, error, error_size)) goto fail;
 
         current = backend->kernels[KERNEL_STAGE3];
-        SET_MEM(current, 0U, GPU_STATE);
+        SET_MEM(current, 0U, GPU_INPUT);
         SET_MEM(current, 1U, GPU_RULES);
         SET_MEM(current, 2U, GPU_ACTIVE);
         SET_ARG(current, 3U, sx);
         SET_ARG(current, 4U, sy);
         SET_ARG(current, 5U, sz);
         SET_ARG(current, 6U, gpu_volume);
-        if (enqueue_kernel(backend, KERNEL_STAGE3, total, nullptr, events,
-                &event_count, PROFILE_STAGE3, error, error_size)) goto fail;
+        if (enqueue_kernel(backend, KERNEL_STAGE3, total, nullptr,
+                1U, &stage2_event, events, &event_count, PROFILE_STAGE3,
+                &stage3_event, error, error_size)) goto fail;
 
         current = backend->kernels[KERNEL_STAGE4];
-        SET_MEM(current, 0U, GPU_STATE);
+        SET_MEM(current, 0U, GPU_INPUT);
         SET_MEM(current, 1U, GPU_RULES);
         SET_MEM(current, 2U, GPU_ACTIVE);
         SET_ARG(current, 3U, sx);
         SET_ARG(current, 4U, sy);
         SET_ARG(current, 5U, sz);
         SET_ARG(current, 6U, gpu_volume);
-        if (enqueue_kernel(backend, KERNEL_STAGE4, total, nullptr, events,
-                &event_count, PROFILE_STAGE4, error, error_size)) goto fail;
+        if (enqueue_kernel(backend, KERNEL_STAGE4, total, nullptr,
+                1U, &stage3_event, events, &event_count, PROFILE_STAGE4,
+                &stage4_event, error, error_size)) goto fail;
 
         current = backend->kernels[KERNEL_STAGE5];
-        SET_MEM(current, 0U, GPU_STATE);
+        SET_MEM(current, 0U, GPU_INPUT);
         SET_MEM(current, 1U, GPU_MULTS);
         SET_MEM(current, 2U, GPU_RULES);
         SET_MEM(current, 3U, GPU_ACTIVE);
         SET_MEM(current, 4U, GPU_MODERATOR_LINE);
-        SET_MEM(current, 5U, GPU_INVALID);
+        SET_MEM(current, 5U, GPU_OUTPUT);
         SET_ARG(current, 6U, sx);
         SET_ARG(current, 7U, sy);
         SET_ARG(current, 8U, sz);
         SET_ARG(current, 9U, gpu_volume);
-        if (enqueue_kernel(backend, KERNEL_STAGE5, total, nullptr, events,
-                &event_count, PROFILE_STAGE5, error, error_size)) goto fail;
+        SET_ARG(current, 10U, gpu_invalid_offset);
+        if (enqueue_kernel(backend, KERNEL_STAGE5, total, nullptr,
+                1U, &stage4_event, events, &event_count, PROFILE_STAGE5,
+                &stage5_event, error, error_size)) goto fail;
 
         current = backend->kernels[KERNEL_REDUCE_PARTIAL];
-        SET_MEM(current, 0U, GPU_STATE);
+        SET_MEM(current, 0U, GPU_INPUT);
         SET_MEM(current, 1U, GPU_MULTS);
         SET_MEM(current, 2U, GPU_ACTIVE);
         SET_MEM(current, 3U, GPU_RATES);
@@ -877,43 +992,43 @@ int evaluator_gpu_run_batch(Evaluator *evaluator, const int *states,
         SET_ARG(current, 9U, gpu_groups);
         const size_t reduce_global = partial_count * GPU_REDUCE_LOCAL_SIZE;
         const size_t reduce_local = GPU_REDUCE_LOCAL_SIZE;
-        if (enqueue_kernel(backend, KERNEL_REDUCE_PARTIAL, reduce_global,
-                &reduce_local, events, &event_count, PROFILE_REDUCE_PARTIAL,
-                error, error_size)) goto fail;
+        if (rates_event) {
+            const cl_event partial_wait[] = {stage5_event, rates_event};
+            if (enqueue_kernel(backend, KERNEL_REDUCE_PARTIAL, reduce_global,
+                    &reduce_local, 2U, partial_wait, events, &event_count,
+                    PROFILE_REDUCE_PARTIAL, &partial_event, error, error_size)) goto fail;
+        } else if (enqueue_kernel(backend, KERNEL_REDUCE_PARTIAL, reduce_global,
+                &reduce_local, 1U, &stage5_event, events, &event_count,
+                PROFILE_REDUCE_PARTIAL, &partial_event, error, error_size)) {
+            goto fail;
+        }
 
         current = backend->kernels[KERNEL_REDUCE_FINAL];
         SET_MEM(current, 0U, GPU_PARTIALS);
-        SET_MEM(current, 1U, GPU_METRICS);
+        SET_MEM(current, 1U, GPU_OUTPUT);
         SET_ARG(current, 2U, gpu_groups);
-        if (enqueue_kernel(backend, KERNEL_REDUCE_FINAL, count, nullptr, events,
-                &event_count, PROFILE_REDUCE_FINAL, error, error_size)) goto fail;
+        if (enqueue_kernel(backend, KERNEL_REDUCE_FINAL,
+                count * GPU_REDUCE_LOCAL_SIZE, &reduce_local,
+                1U, &partial_event, events, &event_count, PROFILE_REDUCE_FINAL,
+                &final_event, error, error_size)) goto fail;
     }
 
-    event = nullptr;
     status = backend->api.EnqueueReadBuffer(backend->queue,
-        backend->buffers[GPU_METRICS], CL_FALSE, 0U,
-        count * 4U * sizeof(double), metrics, 0U, nullptr,
-        backend->profile_enabled ? &event : nullptr);
+        backend->buffers[GPU_OUTPUT], CL_FALSE, 0U, output_bytes,
+        backend->host_output, 1U, &final_event, &output_event);
     if (status != CL_SUCCESS) {
-        set_error(error, error_size, "OpenCL metrics download failed (error %d)", status);
+        set_error(error, error_size, "OpenCL combined output download failed (error %d)", status);
         goto fail;
     }
-    remember_event(events, &event_count, event, PROFILE_READ_METRICS);
-
-    event = nullptr;
-    status = backend->api.EnqueueReadBuffer(backend->queue,
-        backend->buffers[GPU_INVALID], CL_FALSE, 0U,
-        total * sizeof(int), invalid_flags, 0U, nullptr,
-        backend->profile_enabled ? &event : nullptr);
-    if (status != CL_SUCCESS) {
-        set_error(error, error_size, "OpenCL invalid-tile download failed (error %d)", status);
+    if (remember_event(events, &event_count, output_event, PROFILE_READ_OUTPUT)) {
+        (void)backend->api.ReleaseEvent(output_event);
+        set_error(error, error_size, "too many OpenCL events in one batch");
         goto fail;
     }
-    remember_event(events, &event_count, event, PROFILE_READ_INVALID);
 
     {
         const uint64_t wait_start = backend->profile_enabled ? monotonic_ns() : 0U;
-        status = backend->api.Finish(backend->queue);
+        status = backend->api.WaitForEvents(1U, &output_event);
         if (backend->profile_enabled) {
             const uint64_t wait_end = monotonic_ns();
             if (wait_end >= wait_start) backend->profile_ns[PROFILE_QUEUE_WAIT] += wait_end - wait_start;
@@ -921,26 +1036,39 @@ int evaluator_gpu_run_batch(Evaluator *evaluator, const int *states,
         }
     }
     if (status != CL_SUCCESS) {
-        set_error(error, error_size, "OpenCL command queue completion failed (error %d)", status);
-        goto fail_no_finish;
+        set_error(error, error_size, "OpenCL output event wait failed (error %d)", status);
+        goto fail;
     }
+
+    memcpy(metrics, backend->host_output, metrics_bytes);
+    memcpy(invalid_flags, (const unsigned char *)backend->host_output + metrics_bytes,
+        total * sizeof(int));
+
     if (backend->profile_enabled) {
         ++backend->profile_batches;
+        backend->profile_candidates += (uint64_t)count;
+        if (backend->profile_min_batch == 0U || count < backend->profile_min_batch)
+            backend->profile_min_batch = count;
+        if (count > backend->profile_max_batch) backend->profile_max_batch = count;
         collect_events(backend, events, event_count);
+        event_count = 0U;
+    } else {
+        for (size_t i = 0U; i < event_count; ++i)
+            if (events[i].event) (void)backend->api.ReleaseEvent(events[i].event);
         event_count = 0U;
     }
     return 0;
 
 fail:
-    /* Drain already-enqueued nonblocking transfers before the caller reuses or
-       frees its host buffers during CPU fallback. */
     (void)backend->api.Finish(backend->queue);
-fail_no_finish:
     if (backend->profile_enabled) collect_events(backend, events, event_count);
     else {
         for (size_t i = 0U; i < event_count; ++i)
             if (events[i].event) (void)backend->api.ReleaseEvent(events[i].event);
     }
+    return -1;
+
+fail_no_events:
     return -1;
 }
 

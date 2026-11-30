@@ -520,7 +520,6 @@ int evaluator_run_batch(Evaluator *e, const int *const *states,
             } else {
                 if (evaluator_gpu_host_reserve(e, count, total,
                         gpu_error, sizeof(gpu_error))) {
-                    /* Fall through to the CPU evaluator after disabling OpenCL. */
                 } else {
                     int *packed_states = e->gpu_host.states;
                     int *packed_access = e->gpu_host.accessible;

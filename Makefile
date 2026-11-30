@@ -1,4 +1,4 @@
-OPT       ?= -O3 -march=native -DNDEBUG -fno-math-errno -flto -funroll-loops -fno-semantic-interposition
+OPT       ?= -O3 -march=native -DNDEBUG -fno-math-errno -flto -funroll-loops -fno-semantic-interposition -g -fno-omit-frame-pointer
 PREFIX    ?= /usr/local
 TARGET    := fissionopt
 BUILD_DIR := build

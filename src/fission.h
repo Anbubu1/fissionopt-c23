@@ -133,6 +133,8 @@ typedef struct {
     size_t population_count;
     Sample *batch_candidates;
     size_t batch_capacity;
+    Sample *clean_batch_candidates;
+    size_t clean_batch_capacity;
     int *tabu_tile;
     uint64_t *tabu_until;
     size_t tabu_capacity;

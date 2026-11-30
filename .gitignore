@@ -6,3 +6,4 @@
 /old-binaries/
 *.tar.xz
 *.tar.gz
+*.patch

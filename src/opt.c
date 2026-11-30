@@ -34,7 +34,7 @@ static int ensure_batch_capacity(Opt *opt, size_t count) {
     return 0;
 }
 
-static int evaluate_sample_batch(Opt *opt, Sample *samples, size_t count) {
+static int evaluate_sample_refs(Opt *opt, Sample *const *samples, size_t count) {
     if (!count) return 0;
     if (count > SIZE_MAX / sizeof(const int *) ||
         count > SIZE_MAX / sizeof(Evaluation *)) return -1;
@@ -46,14 +46,39 @@ static int evaluate_sample_batch(Opt *opt, Sample *samples, size_t count) {
         return -1;
     }
     for (size_t i = 0U; i < count; ++i) {
-        states[i] = samples[i].state;
-        values[i] = &samples[i].value;
+        states[i] = samples[i]->state;
+        values[i] = &samples[i]->value;
     }
     count_evaluations(opt, (uint64_t)count);
     const int result = evaluator_run_batch(&opt->evaluator, states, values, count);
     free(states);
     free(values);
     return result;
+}
+
+static int evaluate_sample_batch(Opt *opt, Sample *samples, size_t count) {
+    if (!count) return 0;
+    if (count > SIZE_MAX / sizeof(Sample *)) return -1;
+    Sample **refs = malloc(count * sizeof(*refs));
+    if (!refs) return -1;
+    for (size_t i = 0U; i < count; ++i) refs[i] = &samples[i];
+    const int result = evaluate_sample_refs(opt, refs, count);
+    free(refs);
+    return result;
+}
+
+static int ensure_clean_batch_capacity(Opt *opt, size_t count) {
+    if (count <= opt->clean_batch_capacity) return 0;
+    if (count > SIZE_MAX / sizeof(*opt->clean_batch_candidates)) return -1;
+    Sample *items = realloc(opt->clean_batch_candidates, count * sizeof(*items));
+    if (!items) return -1;
+    opt->clean_batch_candidates = items;
+    for (size_t i = opt->clean_batch_capacity; i < count; ++i) {
+        memset(&items[i], 0, sizeof(items[i]));
+        if (sample_init(&items[i], opt->settings)) return -1;
+        opt->clean_batch_capacity = i + 1U;
+    }
+    return 0;
 }
 
 static bool feasible(const Opt *opt, const Evaluation *x) {
@@ -252,11 +277,27 @@ static double secondary_waste(const Settings *settings, const Evaluation *value)
     return (double)value->invalid_count + fmax(0.0, -value->net_heat) / scale;
 }
 
+static int consider_cleaned_best(Opt *opt, const Sample *cleaned) {
+    if (!feasible(opt, &cleaned->value)) return 0;
+
+    const double candidate_score = raw_fitness(opt, &cleaned->value);
+    const double best_score = raw_fitness(opt, &opt->best.value);
+    if (candidate_score < best_score ||
+        (candidate_score == best_score &&
+            secondary_waste(opt->settings, &cleaned->value) >=
+                secondary_waste(opt->settings, &opt->best.value))) return 0;
+    if (sample_copy(&opt->best, cleaned, opt->settings)) return -1;
+    opt->best_changed = true;
+    return 1;
+}
+
 static int update_best(Opt *opt, const Sample *candidate) {
+    if (candidate->value.invalid_count == 0U)
+        return consider_cleaned_best(opt, candidate);
     Sample *cleaned = &opt->children[3];
     if (sample_copy(cleaned, candidate, opt->settings)) return -1;
     bool removed_invalid_tile = false;
-    for (size_t i = 0; i < cleaned->value.invalid_count; ++i) {
+    for (size_t i = 0U; i < cleaned->value.invalid_count; ++i) {
         const Coord c = cleaned->value.invalid_tiles[i];
         const size_t index = state_index(opt->settings, c.x, c.y, c.z);
         const int tile = cleaned->state[index];
@@ -271,19 +312,75 @@ static int update_best(Opt *opt, const Sample *candidate) {
         count_evaluations(opt, 1U);
         if (evaluator_run(&opt->evaluator, cleaned->state, &cleaned->value)) return -1;
     }
-    if (!feasible(opt, &cleaned->value)) return 0;
-
-    const double candidate_score = raw_fitness(opt, &cleaned->value);
-    const double best_score = raw_fitness(opt, &opt->best.value);
-    if (candidate_score < best_score ||
-        (candidate_score == best_score &&
-            secondary_waste(opt->settings, &cleaned->value) >=
-                secondary_waste(opt->settings, &opt->best.value))) return 0;
-    if (sample_copy(&opt->best, cleaned, opt->settings)) return -1;
-    opt->best_changed = true;
-    return 1;
+    return consider_cleaned_best(opt, cleaned);
 }
 
+static int update_best_batch(Opt *opt, Sample *candidates, size_t count) {
+    if (!count) return 0;
+    size_t clean_count = 0U;
+    for (size_t i = 0U; i < count; ++i)
+        if (candidates[i].value.invalid_count != 0U) ++clean_count;
+    if (ensure_clean_batch_capacity(opt, clean_count) ||
+        count > SIZE_MAX / sizeof(Sample *) ||
+        clean_count > SIZE_MAX / sizeof(Sample *)) return -1;
+
+    Sample **cleaned_refs = malloc(count * sizeof(*cleaned_refs));
+    Sample **reevaluate = clean_count ? malloc(clean_count * sizeof(*reevaluate)) : nullptr;
+    if (!cleaned_refs || (clean_count && !reevaluate)) {
+        free(cleaned_refs);
+        free(reevaluate);
+        return -1;
+    }
+
+    size_t clean_index = 0U;
+    size_t reevaluate_count = 0U;
+    for (size_t candidate_index = 0U; candidate_index < count; ++candidate_index) {
+        Sample *source = &candidates[candidate_index];
+        if (source->value.invalid_count == 0U) {
+            cleaned_refs[candidate_index] = source;
+            continue;
+        }
+
+        Sample *cleaned = &opt->clean_batch_candidates[clean_index++];
+        cleaned_refs[candidate_index] = cleaned;
+        if (sample_copy(cleaned, source, opt->settings)) {
+            free(cleaned_refs);
+            free(reevaluate);
+            return -1;
+        }
+        bool removed_invalid_tile = false;
+        for (size_t i = 0U; i < cleaned->value.invalid_count; ++i) {
+            const Coord c = cleaned->value.invalid_tiles[i];
+            const size_t index = state_index(opt->settings, c.x, c.y, c.z);
+            const int tile = cleaned->state[index];
+            if (tile != TILE_AIR) {
+                ++cleaned->limit[tile];
+                cleaned->state[index] = TILE_AIR;
+                removed_invalid_tile = true;
+            }
+        }
+        if (removed_invalid_tile) reevaluate[reevaluate_count++] = cleaned;
+    }
+
+    if (reevaluate_count && evaluate_sample_refs(opt, reevaluate, reevaluate_count)) {
+        free(cleaned_refs);
+        free(reevaluate);
+        return -1;
+    }
+    free(reevaluate);
+
+    int improved_any = 0;
+    for (size_t candidate_index = 0U; candidate_index < count; ++candidate_index) {
+        const int improved = consider_cleaned_best(opt, cleaned_refs[candidate_index]);
+        if (improved < 0) {
+            free(cleaned_refs);
+            return -1;
+        }
+        if (improved) improved_any = 1;
+    }
+    free(cleaned_refs);
+    return improved_any;
+}
 
 static bool coord_in_box(Coord c, const int lo[3], const int hi[3]) {
     return c.x >= lo[0] && c.x <= hi[0] &&
@@ -873,10 +970,9 @@ static int calibrate_sa_temperature(Opt *opt) {
         }
     }
     if (evaluate_sample_batch(opt, opt->batch_candidates, candidate_count)) return -1;
+    if (update_best_batch(opt, opt->batch_candidates, candidate_count) < 0) return -1;
     for (size_t i = 0U; i < candidate_count; ++i) {
         Sample *candidate = &opt->batch_candidates[i];
-        const int improved_best = update_best(opt, candidate);
-        if (improved_best < 0) return -1;
         const double candidate_fitness = heuristic_fitness(opt, candidate);
         if (candidate_fitness < opt->parent_fitness &&
             drop_count < FISSION_SA_MAX_CALIBRATION_SAMPLES) {
@@ -970,8 +1066,7 @@ int opt_init_heuristic_with_gpu(Opt *opt, const Settings *settings,
             }
         }
         if (evaluate_sample_batch(opt, opt->population, opt->population_count)) goto fail;
-        for (size_t i = 0U; i < opt->population_count; ++i)
-            if (update_best(opt, &opt->population[i]) < 0) goto fail;
+        if (update_best_batch(opt, opt->population, opt->population_count) < 0) goto fail;
         size_t elite = 0U;
         double elite_fitness = heuristic_fitness(opt, &opt->population[0]);
         for (size_t i = 1; i < opt->population_count; ++i) {
@@ -1005,8 +1100,9 @@ int opt_init_heuristic_with_gpu(Opt *opt, const Settings *settings,
         for (size_t j = 0U; j < derived_count; ++j) {
             if (sample_copy(&opt->population[derived_start + j],
                     &opt->batch_candidates[j], settings)) goto fail;
-            if (update_best(opt, &opt->population[derived_start + j]) < 0) goto fail;
         }
+        if (update_best_batch(opt, &opt->population[derived_start],
+                derived_count) < 0) goto fail;
         elite = 0U;
         elite_fitness = heuristic_fitness(opt, &opt->population[0]);
         for (size_t i = 1U; i < opt->population_count; ++i) {
@@ -1043,6 +1139,9 @@ void opt_destroy(Opt *opt) {
     for (size_t i = 0U; i < opt->batch_capacity; ++i)
         sample_destroy(&opt->batch_candidates[i]);
     free(opt->batch_candidates);
+    for (size_t i = 0U; i < opt->clean_batch_capacity; ++i)
+        sample_destroy(&opt->clean_batch_candidates[i]);
+    free(opt->clean_batch_candidates);
     free(opt->tabu_tile);
     free(opt->tabu_until);
     for (int i = 0; i < FISSION_N_CHILDREN; ++i) sample_destroy(&opt->children[i]);
@@ -1341,11 +1440,11 @@ static int opt_step_tabu(Opt *opt) {
         ++batch_count;
     }
     if (evaluate_sample_batch(opt, opt->batch_candidates, batch_count)) return -1;
+    const int improved_batch = update_best_batch(opt, opt->batch_candidates, batch_count);
+    if (improved_batch < 0) return -1;
+    if (improved_batch) improved_global = true;
     for (size_t attempt = 0U; attempt < batch_count; ++attempt) {
         candidate = &opt->batch_candidates[attempt];
-        const int improved = update_best(opt, candidate);
-        if (improved < 0) return -1;
-        if (improved) improved_global = true;
         const double fitness = heuristic_fitness(opt, candidate);
         const bool aspiration = feasible(opt, &candidate->value) &&
             raw_fitness(opt, &candidate->value) > global_best_raw &&
