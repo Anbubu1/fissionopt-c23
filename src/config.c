@@ -161,15 +161,13 @@ static int config_handler(void *user, const char *section, const char *name, con
             return 1;
         }
         if (!strcasecmp(name, "ensure_active_cooler_accessible") || !strcasecmp(name, "ensure_heat_neutral") ||
-            !strcasecmp(name, "sym_x") || !strcasecmp(name, "sym_y") || !strcasecmp(name, "sym_z") ||
-            !strcasecmp(name, "use_neural_net")) {
+            !strcasecmp(name, "sym_x") || !strcasecmp(name, "sym_y") || !strcasecmp(name, "sym_z")) {
             if (!parse_bool(value, &bv)) { set_error(ctx, section, name, "expected true/false, yes/no, on/off, or 1/0"); return 0; }
             if (!strcasecmp(name, "ensure_active_cooler_accessible")) s->ensure_active_cooler_accessible = bv;
             else if (!strcasecmp(name, "ensure_heat_neutral")) s->ensure_heat_neutral = bv;
             else if (!strcasecmp(name, "sym_x")) s->sym_x = bv;
             else if (!strcasecmp(name, "sym_y")) s->sym_y = bv;
             else if (!strcasecmp(name, "sym_z")) s->sym_z = bv;
-            else s->use_neural_net = bv;
             return 1;
         }
         if (!strcasecmp(name, "goal")) {
@@ -180,6 +178,16 @@ static int config_handler(void *user, const char *section, const char *name, con
             return 1;
         }
         set_error(ctx, section, name, "unknown core setting");
+        return 0;
+    }
+
+    if (!strcasecmp(section, "neural_net")) {
+        if (!strcasecmp(name, "use_neural_net")) {
+            if (!parse_bool(value, &bv)) { set_error(ctx, section, name, "expected true/false, yes/no, on/off, or 1/0"); return 0; }
+            s->use_neural_net = bv;
+            return 1;
+        }
+        set_error(ctx, section, name, "unknown neural-network setting");
         return 0;
     }
 
@@ -225,7 +233,7 @@ static int config_handler(void *user, const char *section, const char *name, con
         return 1;
     }
 
-    set_error(ctx, section, name, "unknown section (use core, limits, cooling, or heuristics)");
+    set_error(ctx, section, name, "unknown section (use core, neural_net, limits, cooling, or heuristics)");
     return 0;
 }
 
@@ -252,9 +260,11 @@ void print_ini_template(FILE *stream) {
         "; Mirror mutations across the selected reactor axes. Forcing symmetry will almost always result in a better reactor.\n"
         "sym_x = true\n"
         "sym_y = true\n"
-        "sym_z = true\n"
-        "; Enable the neural-network-guided reinforcement-learning stage. This retains a\n"
-        "; replay pool (up to one million vectors, 82 features each); use --oom to cap RSS.\n"
+        "sym_z = true\n\n"
+        "[neural_net]\n"
+        "; Enable neural-network guidance for the MLP heuristic only; SA, MGA, and Tabu ignore this setting.\n"
+        "; When enabled, MLP allocates the network and a replay pool holding up to 1,000,000 feature vectors\n"
+        "; (up to 82 features each). Set false to run MLP without neural-network guidance or those allocations.\n"
         "use_neural_net = true\n\n"
         "[heuristics]\n"
         "; Initial layout density is sampled uniformly between these physical occupancy fractions.\n"

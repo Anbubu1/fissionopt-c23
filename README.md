@@ -24,15 +24,16 @@ The optimizer runs until interrupted or until a configured stop condition is rea
 
 The checkpoint contains the configuration, current and best samples, optimizer counters and penalties, the PRNG state and shuffled coordinate permutation, and (when enabled) the neural network's coefficients, Adam accumulators, trajectory ring, replay features, and target values. The binary format is versioned but is intended to be resumed by a compatible build of FissionOpt on the same architecture and ABI.
 
-The MLP replay pool holds up to one million feature vectors. At the maximum 82 features per vector, its feature storage alone can reach about 626 MiB, before target values and network/workspace allocations. The feature vector includes block and invalid-block histograms, evaluator statistics, and coarse spatial counts for fuel cells, moderators, normal coolers, and active coolers. Disabling `use_neural_net` avoids this pool and the network. `--oom` checks resident memory after each optimizer step; it is a soft cap, not an allocator-level limit.
+The MLP replay pool holds up to one million feature vectors. At the maximum 82 features per vector, its feature storage alone can reach about 626 MiB, before target values and network/workspace allocations. The feature vector includes block and invalid-block histograms, evaluator statistics, and coarse spatial counts for fuel cells, moderators, normal coolers, and active coolers. Setting `[neural_net] use_neural_net = false` avoids this pool and the network. `--oom` checks resident memory after each optimizer step; it is a soft cap, not an allocator-level limit.
 
 `--timeout N` and `--oom N` are checked after each complete optimizer step. OOM is based on the process resident set size (RSS), read from `/proc/self/statm` on Linux. It is a graceful soft cap: one indivisible optimizer step can temporarily take the process beyond the configured threshold before the next check.
 
 ## INI format
 
-Run `--ini-template` for a fully commented example. The file has four sections:
+Run `--ini-template` for a fully commented example. The file has five sections:
 
-- `[core]`: interior dimensions, fuel base power/heat, objective, accessibility and heat-neutral constraints, symmetry, and whether to enable the neural-network-guided reinforcement-learning stage.
+- `[core]`: interior dimensions, fuel base power/heat, objective, accessibility and heat-neutral constraints, and symmetry.
+- `[neural_net]`: whether to enable neural-network guidance for the MLP heuristic. Other heuristics ignore `use_neural_net`; disabling it skips the network and replay-pool allocations.
 - `[limits]`: maximum block counts. `-1` means unlimited; `0` prohibits that block. The 15 normal coolers, 15 active variants, fuel cells, and moderators have separate limits.
 - `[cooling]`: cooling rates in H/t for the 15 normal and 15 active cooler variants; a new run replaces these values with `--preset` (default `default`).
 - `[heuristics]`: initialization density and tile-family weights, MGA novelty weight, SA calibration/acceptance settings, and Tabu candidate/tenure settings.
@@ -61,7 +62,7 @@ Only one of `--ini` and `--continue` may be specified. A checkpoint is written w
 
 `--heuristic` selects the search strategy for a new run:
 
-- `mlp` (default): the existing MLP-guided optimizer. Neural-network guidance is controlled by `use_neural_net` in the INI file.
+- `mlp` (default): the existing MLP-guided optimizer. Neural-network guidance is controlled by `[neural_net] use_neural_net` in the INI file.
 - `sa`: simulated annealing, with temperature calibrated using a stratified sample of every neighbourhood operator, adaptive operator weights, a configurable acceptance-rate controller, and periodic reheating after stagnation. Its move portfolio includes single-orbit changes, symmetry-aware swaps, local clusters, fuel-cell/moderator lines, cooler substitutions, and cooler relocation.
 - `mga`: a memetic genetic algorithm. It maintains a population, uses bounded 3-D module crossover across symmetry orbits, selects parents using fitness rank and exact symmetry-weighted layout novelty, adapts mutation strength to diversity/stagnation, and locally refines offspring using the shared structural neighbourhood portfolio. Inventory repair preferentially trims blocks outside an inherited module.
 - `tabu`: short-term-memory Tabu Search. It evaluates a bounded candidate list from the shared structural neighbourhood portfolio, prohibits immediate reversal of changed symmetry-orbit assignments using randomized tabu tenures, and uses an aspiration rule when a tabu move improves the global best. A diversification restart follows prolonged stagnation.
