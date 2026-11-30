@@ -71,7 +71,9 @@ static void print_help(FILE *stream) {
         "                            Valid presets: default, e2e, po3.\n"
         "      --gpu                Attempt OpenCL acceleration for batched candidate\n"
         "                            evaluation and the spatial evaluator; fall back to CPU\n"
-        "                            when no compatible GPU is available.\n\n"
+        "                            when no compatible GPU is available. OpenCL\n\n"
+        "                            acceleration should only be considered for interiors\n"
+        "                            of more than 1000 blocks of volume.\n\n"
         "Output:\n"
         "  Progress, diagnostics, the best layer-by-layer reactor preview, and the\n"
         "  final metrics summary are written to stderr.\n"
@@ -112,7 +114,7 @@ static bool print_option_help(FILE *stream, const char *option) {
         (void)fputs("--preset NAME\nOverride all 30 cooling rates from the INI configuration.\n", stream);
         print_cooling_presets(stream);
     } else if (!strcmp(option, "--gpu") || !strcmp(option, "gpu")) {
-        (void)fputs("--gpu\nAttempt OpenCL acceleration for batched candidate evaluation and the spatial evaluator. Cooler-accessibility flood fill, the neural network, and search algorithms remain on the CPU. If no compatible OpenCL GPU is available, or GPU execution fails, FissionOpt falls back to the CPU evaluator.\n", stream);
+        (void)fputs("--gpu\nAttempt OpenCL acceleration for batched candidate evaluation and the spatial evaluator. Cooler-accessibility flood fill, the neural network, and search algorithms remain on the CPU. If no compatible OpenCL GPU is available, or GPU execution fails, FissionOpt falls back to the CPU evaluator. OpenCL acceleration should only be considered for interiors of more than 1000 blocks of volume.\n", stream);
     } else {
         (void)fprintf(stderr, "error: unknown help option '%s'\nUse --help to list valid options.\n", option);
         return false;
