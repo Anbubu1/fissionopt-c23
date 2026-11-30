@@ -79,4 +79,6 @@ The `[heuristics]` defaults are: initialization occupancy 0.40–0.80, family we
 
 Run `make benchmark` to execute MLP, SA, MGA, and Tabu Search sequentially with the same settings and seed. Each run uses `--timeout 600 --oom 1024`, starts from a fresh initialization, and writes its own checkpoint and combined output log under `benchmark-results/`. Set `BENCHMARK_SEED` to select a reproducible seed, for example `make benchmark BENCHMARK_SEED=42` (default `5489`).
 
-The benchmark target only runs on the machine invoking Make; it is not part of the build and is not run by `make all`.
+## Other
+
+Release binaries do not contain the -march=native flag during compilation for compatibility. If wanted, compile the project with those flags.
