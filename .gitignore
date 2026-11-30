@@ -4,6 +4,7 @@
 /fissionopt.state.tmp.*
 /benchmark-results/
 /old-binaries/
+compile_commands.json
 *.tar.xz
 *.tar.gz
 *.patch
