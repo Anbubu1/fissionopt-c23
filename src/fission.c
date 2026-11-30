@@ -162,32 +162,31 @@ int evaluator_init(Evaluator *e, const Settings *s) {
         return -1;
     }
 
-    enum { NEIGHBOR_COUNT = 6 };
-    const size_t neighbor_bytes_per_cell = NEIGHBOR_COUNT * sizeof(*e->neighbors);
-    const size_t neighbor_table_limit = 64U * 1024U * 1024U;
-    if (e->volume <= SIZE_MAX / neighbor_bytes_per_cell &&
-        e->volume * neighbor_bytes_per_cell <= neighbor_table_limit &&
-        e->volume <= (size_t)UINT32_MAX) {
-        e->neighbors = malloc(e->volume * neighbor_bytes_per_cell);
-        if (e->neighbors) {
-            const size_t plane = ny * nz;
+    const size_t neighbor_mask_limit = 64U * 1024U * 1024U;
+    if (e->volume <= neighbor_mask_limit) {
+        e->neighbor_masks = malloc(e->volume * sizeof(*e->neighbor_masks));
+        if (e->neighbor_masks) {
             for (int x = 0; x < e->size_x; ++x) {
                 for (int y = 0; y < e->size_y; ++y) {
                     const size_t row = ((size_t)x * ny + (size_t)y) * nz;
                     for (int z = 0; z < e->size_z; ++z) {
-                        const size_t i = row + (size_t)z;
-                        uint32_t *n = e->neighbors + i * NEIGHBOR_COUNT;
-                        n[0] = x > 0 ? (uint32_t)(i - plane) : UINT32_MAX;
-                        n[1] = x + 1 < e->size_x ? (uint32_t)(i + plane) : UINT32_MAX;
-                        n[2] = y > 0 ? (uint32_t)(i - nz) : UINT32_MAX;
-                        n[3] = y + 1 < e->size_y ? (uint32_t)(i + nz) : UINT32_MAX;
-                        n[4] = z > 0 ? (uint32_t)(i - 1U) : UINT32_MAX;
-                        n[5] = z + 1 < e->size_z ? (uint32_t)(i + 1U) : UINT32_MAX;
+                        uint8_t mask = 0U;
+                        if (x > 0) mask |= UINT8_C(1) << 0;
+                        if (x + 1 < e->size_x) mask |= UINT8_C(1) << 1;
+                        if (y > 0) mask |= UINT8_C(1) << 2;
+                        if (y + 1 < e->size_y) mask |= UINT8_C(1) << 3;
+                        if (z > 0) mask |= UINT8_C(1) << 4;
+                        if (z + 1 < e->size_z) mask |= UINT8_C(1) << 5;
+                        e->neighbor_masks[row + (size_t)z] = mask;
                     }
                 }
             }
         }
     }
+
+    const char *profile_env = getenv("FISSIONOPT_ACCESSIBILITY_PROFILE");
+    e->accessibility_profile_enabled = profile_env && profile_env[0] &&
+        strcmp(profile_env, "0") != 0;
     return 0;
 }
 
@@ -204,7 +203,7 @@ void evaluator_destroy(Evaluator *e) {
     free(e->visited);
     free(e->is_accessible);
     free(e->stack);
-    free(e->neighbors);
+    free(e->neighbor_masks);
     memset(e, 0, sizeof(*e));
 }
 
@@ -281,25 +280,164 @@ static int count_casing_neighbors(const Evaluator *e, int x, int y, int z) {
          + (int)!in_bounds(e, x, y, z + 1);
 }
 
-static inline void accessibility_seed(Evaluator *e, int compatible,
-    unsigned char tag, size_t index, size_t *tail) {
+enum {
+    ACCESS_NEG_X = 1U << 0,
+    ACCESS_POS_X = 1U << 1,
+    ACCESS_NEG_Y = 1U << 2,
+    ACCESS_POS_Y = 1U << 3,
+    ACCESS_NEG_Z = 1U << 4,
+    ACCESS_POS_Z = 1U << 5
+};
+
+static inline unsigned accessibility_popcount6(uint8_t mask) {
+    mask = (uint8_t)(mask - ((mask >> 1U) & UINT8_C(0x55)));
+    mask = (uint8_t)((mask & UINT8_C(0x33)) + ((mask >> 2U) & UINT8_C(0x33)));
+    return (unsigned)((mask + (mask >> 4U)) & UINT8_C(0x0f));
+}
+
+static inline void accessibility_enqueue(Evaluator *e, int compatible,
+        unsigned char tag, size_t index, size_t *tail, bool is_seed,
+        int type_index) {
+    if (e->visited[index] == tag) {
+        if (e->accessibility_profile_enabled)
+            ++e->accessibility_stats.visited_skips;
+        return;
+    }
+
     const int tile = e->state[index];
-    if ((tile == TILE_AIR || tile == compatible) && e->visited[index] != tag) {
-        e->visited[index] = tag;
-        e->stack[(*tail)++] = index;
+    if (tile != TILE_AIR && tile != compatible) {
+        if (e->accessibility_profile_enabled)
+            ++e->accessibility_stats.incompatible_tile_skips;
+        return;
+    }
+
+    e->visited[index] = tag;
+    /* Accessibility is final as soon as a compatible cooler is enqueued. */
+    if (tile == compatible) e->is_accessible[index] = 1U;
+    e->stack[(*tail)++] = index;
+    if (e->accessibility_profile_enabled) {
+        ++e->accessibility_stats.accepted_nodes;
+        if (is_seed) ++e->accessibility_stats.seeds_by_type[type_index];
+    }
+}
+
+static void accessibility_seed_boundary(Evaluator *e, int compatible,
+        unsigned char tag, int type_index, size_t sx, size_t sy, size_t sz,
+        size_t plane, size_t *tail) {
+    for (size_t y = 0U; y < sy; ++y) {
+        for (size_t z = 0U; z < sz; ++z) {
+            accessibility_enqueue(e, compatible, tag, y * sz + z,
+                tail, true, type_index);
+            if (sx > 1U)
+                accessibility_enqueue(e, compatible, tag,
+                    (sx - 1U) * plane + y * sz + z,
+                    tail, true, type_index);
+        }
+    }
+    for (size_t x = 0U; x < sx; ++x) {
+        for (size_t z = 0U; z < sz; ++z) {
+            accessibility_enqueue(e, compatible, tag, x * plane + z,
+                tail, true, type_index);
+            if (sy > 1U)
+                accessibility_enqueue(e, compatible, tag,
+                    x * plane + (sy - 1U) * sz + z,
+                    tail, true, type_index);
+        }
+    }
+    for (size_t x = 0U; x < sx; ++x) {
+        for (size_t y = 0U; y < sy; ++y) {
+            accessibility_enqueue(e, compatible, tag, x * plane + y * sz,
+                tail, true, type_index);
+            if (sz > 1U)
+                accessibility_enqueue(e, compatible, tag,
+                    x * plane + y * sz + (sz - 1U),
+                    tail, true, type_index);
+        }
+    }
+}
+
+/* The mask path has no per-cell branch selecting a different traversal method. */
+static void accessibility_flood_fill_masked(Evaluator *e, int compatible,
+        unsigned char tag, int type_index, size_t plane, size_t sz,
+        size_t *tail) {
+    size_t head = 0U;
+    while (head < *tail) {
+        const size_t i = e->stack[head++];
+        const uint8_t mask = e->neighbor_masks[i];
+        if (e->accessibility_profile_enabled) {
+            ++e->accessibility_stats.dequeued_cells;
+            e->accessibility_stats.neighbor_slots_tested += 6U;
+            e->accessibility_stats.boundary_skips +=
+                6U - (uint64_t)accessibility_popcount6(mask);
+        }
+
+        if (mask & ACCESS_NEG_X)
+            accessibility_enqueue(e, compatible, tag, i - plane, tail, false, type_index);
+        if (mask & ACCESS_POS_X)
+            accessibility_enqueue(e, compatible, tag, i + plane, tail, false, type_index);
+        if (mask & ACCESS_NEG_Y)
+            accessibility_enqueue(e, compatible, tag, i - sz, tail, false, type_index);
+        if (mask & ACCESS_POS_Y)
+            accessibility_enqueue(e, compatible, tag, i + sz, tail, false, type_index);
+        if (mask & ACCESS_NEG_Z)
+            accessibility_enqueue(e, compatible, tag, i - 1U, tail, false, type_index);
+        if (mask & ACCESS_POS_Z)
+            accessibility_enqueue(e, compatible, tag, i + 1U, tail, false, type_index);
+    }
+}
+
+/* Arithmetic fallback for volumes where allocating the mask table is unsuitable. */
+static void accessibility_flood_fill_arithmetic(Evaluator *e, int compatible,
+        unsigned char tag, int type_index, size_t plane, size_t sy, size_t sz,
+        size_t *tail) {
+    size_t head = 0U;
+    while (head < *tail) {
+        const size_t i = e->stack[head++];
+        const size_t z = i % sz;
+        const size_t q = i / sz;
+        const size_t y = q % sy;
+        const size_t x = q / sy;
+        if (e->accessibility_profile_enabled) {
+            ++e->accessibility_stats.dequeued_cells;
+            e->accessibility_stats.neighbor_slots_tested += 6U;
+        }
+
+        if (x > 0U)
+            accessibility_enqueue(e, compatible, tag, i - plane, tail, false, type_index);
+        else if (e->accessibility_profile_enabled)
+            ++e->accessibility_stats.boundary_skips;
+        if (x + 1U < (size_t)e->size_x)
+            accessibility_enqueue(e, compatible, tag, i + plane, tail, false, type_index);
+        else if (e->accessibility_profile_enabled)
+            ++e->accessibility_stats.boundary_skips;
+        if (y > 0U)
+            accessibility_enqueue(e, compatible, tag, i - sz, tail, false, type_index);
+        else if (e->accessibility_profile_enabled)
+            ++e->accessibility_stats.boundary_skips;
+        if (y + 1U < sy)
+            accessibility_enqueue(e, compatible, tag, i + sz, tail, false, type_index);
+        else if (e->accessibility_profile_enabled)
+            ++e->accessibility_stats.boundary_skips;
+        if (z > 0U)
+            accessibility_enqueue(e, compatible, tag, i - 1U, tail, false, type_index);
+        else if (e->accessibility_profile_enabled)
+            ++e->accessibility_stats.boundary_skips;
+        if (z + 1U < sz)
+            accessibility_enqueue(e, compatible, tag, i + 1U, tail, false, type_index);
+        else if (e->accessibility_profile_enabled)
+            ++e->accessibility_stats.boundary_skips;
     }
 }
 
 static void compute_cooler_accessibility(Evaluator *e) {
-    enum { ACTIVE_COOLER_TYPES = TILE_CELL - TILE_ACTIVE_BASE, NEIGHBOR_COUNT = 6 };
-    unsigned char present[ACTIVE_COOLER_TYPES] = {0U};
+    unsigned char present[FISSION_ACTIVE_COOLER_TYPES] = {0U};
     const size_t sx = (size_t)e->size_x;
     const size_t sy = (size_t)e->size_y;
     const size_t sz = (size_t)e->size_z;
     const size_t plane = sy * sz;
 
     memset(e->is_accessible, 0, e->volume * sizeof(*e->is_accessible));
-    /* A single clear gives each active cooler type its own nonzero visit tag. */
+    /* Each active cooler type gets a distinct nonzero visitation tag. */
     memset(e->visited, 0, e->volume * sizeof(*e->visited));
 
     for (size_t i = 0U; i < e->volume; ++i) {
@@ -308,72 +446,28 @@ static void compute_cooler_accessibility(Evaluator *e) {
             present[tile - TILE_ACTIVE_BASE] = 1U;
     }
 
-    for (int type = 0; type < ACTIVE_COOLER_TYPES; ++type) {
-        if (!present[type]) continue;
-        const int compatible = TILE_ACTIVE_BASE + type;
-        const unsigned char tag = (unsigned char)(type + 1);
-        size_t head = 0U, tail = 0U;
-
-        for (size_t y = 0U; y < sy; ++y) {
-            for (size_t z = 0U; z < sz; ++z) {
-                accessibility_seed(e, compatible, tag, y * sz + z, &tail);
-                if (sx > 1U)
-                    accessibility_seed(e, compatible, tag, (sx - 1U) * plane + y * sz + z, &tail);
-            }
+    /* Select the traversal implementation once, outside all BFS cell loops. */
+    if (e->neighbor_masks) {
+        for (int type = 0; type < FISSION_ACTIVE_COOLER_TYPES; ++type) {
+            if (!present[type]) continue;
+            const int compatible = TILE_ACTIVE_BASE + type;
+            const unsigned char tag = (unsigned char)(type + 1);
+            size_t tail = 0U;
+            accessibility_seed_boundary(e, compatible, tag, type,
+                sx, sy, sz, plane, &tail);
+            accessibility_flood_fill_masked(e, compatible, tag, type,
+                plane, sz, &tail);
         }
-        for (size_t x = 0U; x < sx; ++x) {
-            for (size_t z = 0U; z < sz; ++z) {
-                accessibility_seed(e, compatible, tag, x * plane + z, &tail);
-                if (sy > 1U)
-                    accessibility_seed(e, compatible, tag, x * plane + (sy - 1U) * sz + z, &tail);
-            }
-        }
-        for (size_t x = 0U; x < sx; ++x) {
-            for (size_t y = 0U; y < sy; ++y) {
-                accessibility_seed(e, compatible, tag, x * plane + y * sz, &tail);
-                if (sz > 1U)
-                    accessibility_seed(e, compatible, tag, x * plane + y * sz + (sz - 1U), &tail);
-            }
-        }
-
-        while (head < tail) {
-            const size_t i = e->stack[head++];
-            if (e->state[i] == compatible) e->is_accessible[i] = 1U;
-
-            if (e->neighbors) {
-                const uint32_t *neighbors = e->neighbors + i * NEIGHBOR_COUNT;
-                for (int d = 0; d < NEIGHBOR_COUNT; ++d) {
-                    const uint32_t neighbor = neighbors[d];
-                    if (neighbor == UINT32_MAX) continue;
-                    const size_t ni = (size_t)neighbor;
-                    if (e->visited[ni] == tag) continue;
-                    const int tile = e->state[ni];
-                    if (tile != TILE_AIR && tile != compatible) continue;
-                    e->visited[ni] = tag;
-                    e->stack[tail++] = ni;
-                }
-            } else {
-                const size_t z = i % sz;
-                const size_t q = i / sz;
-                const size_t y = q % sy;
-                const size_t x = q / sy;
-                const size_t candidates[NEIGHBOR_COUNT] = {
-                    x > 0U ? i - plane : SIZE_MAX,
-                    x + 1U < sx ? i + plane : SIZE_MAX,
-                    y > 0U ? i - sz : SIZE_MAX,
-                    y + 1U < sy ? i + sz : SIZE_MAX,
-                    z > 0U ? i - 1U : SIZE_MAX,
-                    z + 1U < sz ? i + 1U : SIZE_MAX
-                };
-                for (int d = 0; d < NEIGHBOR_COUNT; ++d) {
-                    const size_t ni = candidates[d];
-                    if (ni == SIZE_MAX || e->visited[ni] == tag) continue;
-                    const int tile = e->state[ni];
-                    if (tile != TILE_AIR && tile != compatible) continue;
-                    e->visited[ni] = tag;
-                    e->stack[tail++] = ni;
-                }
-            }
+    } else {
+        for (int type = 0; type < FISSION_ACTIVE_COOLER_TYPES; ++type) {
+            if (!present[type]) continue;
+            const int compatible = TILE_ACTIVE_BASE + type;
+            const unsigned char tag = (unsigned char)(type + 1);
+            size_t tail = 0U;
+            accessibility_seed_boundary(e, compatible, tag, type,
+                sx, sy, sz, plane, &tail);
+            accessibility_flood_fill_arithmetic(e, compatible, tag, type,
+                plane, sy, sz, &tail);
         }
     }
 }

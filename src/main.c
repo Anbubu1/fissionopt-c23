@@ -567,6 +567,23 @@ int main(int argc, char **argv) {
         exit_status = 1;
     }
 
+    if (opt.evaluator.accessibility_profile_enabled) {
+        const CoolerAccessibilityStats *stats = &opt.evaluator.accessibility_stats;
+        (void)fprintf(stderr,
+            "\naccessibility profile: dequeued=%" PRIu64
+            " neighbor_slots=%" PRIu64 " boundary_skips=%" PRIu64
+            " visited_skips=%" PRIu64 " incompatible_skips=%" PRIu64
+            " accepted=%" PRIu64 "\n",
+            stats->dequeued_cells, stats->neighbor_slots_tested,
+            stats->boundary_skips, stats->visited_skips,
+            stats->incompatible_tile_skips, stats->accepted_nodes);
+        for (int type = 0; type < FISSION_ACTIVE_COOLER_TYPES; ++type) {
+            if (stats->seeds_by_type[type] == 0U) continue;
+            (void)fprintf(stderr, "  boundary_seeds[%s]=%" PRIu64 "\n",
+                tile_name(TILE_ACTIVE_BASE + type), stats->seeds_by_type[type]);
+        }
+    }
+
     const Evaluation *eval = &opt.best.value;
     (void)fprintf(stderr, "\nalgorithm: pre-overhaul\nheuristic: %s\nseed: %" PRIu64 "\nsteps: %"PRIu64"\nevaluations: %"PRIu64"\nepisode: %d\nstage: %d\niteration: %d\ndimensions: [%d, %d, %d]\nfuel: [%.10g, %.10g]\nmetrics:\n - power: %.10g\n - heat: %.10g\n - cooling: %.10g\n - net_heat: %.10g\n - duty_cycle: %.10g%%\n - average_power: %.10g\n - average_breeding: %.10g\n - efficiency: %.10g%%\n",
             heuristic_name(opt.heuristic), opt.seed, opt.total_steps, opt.total_evaluations,

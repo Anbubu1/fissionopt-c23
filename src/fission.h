@@ -97,6 +97,18 @@ typedef struct {
     size_t batch_capacity;
 } GpuHostBuffers;
 
+enum { FISSION_ACTIVE_COOLER_TYPES = TILE_CELL - TILE_ACTIVE_BASE };
+
+typedef struct {
+    uint64_t dequeued_cells;
+    uint64_t neighbor_slots_tested;
+    uint64_t boundary_skips;
+    uint64_t visited_skips;
+    uint64_t incompatible_tile_skips;
+    uint64_t accepted_nodes;
+    uint64_t seeds_by_type[FISSION_ACTIVE_COOLER_TYPES];
+} CoolerAccessibilityStats;
+
 typedef struct {
     int size_x, size_y, size_z;
     size_t volume;
@@ -109,7 +121,9 @@ typedef struct {
     unsigned char *visited;
     unsigned char *is_accessible;
     size_t *stack;
-    uint32_t *neighbors; /* Optional precomputed six-neighbour indices. */
+    uint8_t *neighbor_masks; /* Optional six-bit valid-neighbour mask per cell. */
+    bool accessibility_profile_enabled;
+    CoolerAccessibilityStats accessibility_stats;
     const int *state;
     const Settings *settings;
 } Evaluator;

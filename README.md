@@ -94,6 +94,10 @@ Run `make benchmark` to execute MLP, SA, MGA, and Tabu Search with CPU evaluatio
 
 Release binaries do not contain the `-march=native` flag during compilation for compatibility. If wanted, compile the project with those flags.
 
+### Cooler-accessibility profiling
+
+Set `FISSIONOPT_ACCESSIBILITY_PROFILE=1` to report CPU cooler-accessibility traversal counters at shutdown (dequeued cells, neighbour slots, boundary/visited/incompatible skips, accepted nodes, and boundary seeds per cooler type). Counters are collected only when this variable is enabled.
+
 ### GPU profiling
 
 Set `FISSIONOPT_GPU_PROFILE=1` when running with `--gpu` to enable OpenCL event profiling. At shutdown, FissionOpt prints accumulated device time for uploads, each evaluator kernel, downloads, and the queue-completion wait. Profiling is disabled by default so normal GPU runs do not pay the event-query overhead. The cooling-rate table is uploaded once per device-buffer allocation, GPU transfers are queued asynchronously and synchronized once after the batch, and the host-side packing/result buffers are retained for reuse.
