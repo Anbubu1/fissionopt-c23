@@ -109,6 +109,7 @@ typedef struct {
     unsigned char *visited;
     unsigned char *is_accessible;
     size_t *stack;
+    uint32_t *neighbors; /* Optional precomputed six-neighbour indices. */
     const int *state;
     const Settings *settings;
 } Evaluator;

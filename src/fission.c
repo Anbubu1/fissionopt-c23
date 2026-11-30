@@ -140,10 +140,6 @@ static bool in_bounds(const Evaluator *e, int x, int y, int z) {
     return x >= 0 && y >= 0 && z >= 0 && x < e->size_x && y < e->size_y && z < e->size_z;
 }
 
-static bool is_air_or_compatible(int tile, int compatible) {
-    return tile == TILE_AIR || tile == compatible;
-}
-
 int evaluator_init(Evaluator *e, const Settings *s) {
     memset(e, 0, sizeof(*e));
     const size_t nx = (size_t)s->size_x, ny = (size_t)s->size_y, nz = (size_t)s->size_z;
@@ -165,6 +161,33 @@ int evaluator_init(Evaluator *e, const Settings *s) {
         evaluator_destroy(e);
         return -1;
     }
+
+    enum { NEIGHBOR_COUNT = 6 };
+    const size_t neighbor_bytes_per_cell = NEIGHBOR_COUNT * sizeof(*e->neighbors);
+    const size_t neighbor_table_limit = 64U * 1024U * 1024U;
+    if (e->volume <= SIZE_MAX / neighbor_bytes_per_cell &&
+        e->volume * neighbor_bytes_per_cell <= neighbor_table_limit &&
+        e->volume <= (size_t)UINT32_MAX) {
+        e->neighbors = malloc(e->volume * neighbor_bytes_per_cell);
+        if (e->neighbors) {
+            const size_t plane = ny * nz;
+            for (int x = 0; x < e->size_x; ++x) {
+                for (int y = 0; y < e->size_y; ++y) {
+                    const size_t row = ((size_t)x * ny + (size_t)y) * nz;
+                    for (int z = 0; z < e->size_z; ++z) {
+                        const size_t i = row + (size_t)z;
+                        uint32_t *n = e->neighbors + i * NEIGHBOR_COUNT;
+                        n[0] = x > 0 ? (uint32_t)(i - plane) : UINT32_MAX;
+                        n[1] = x + 1 < e->size_x ? (uint32_t)(i + plane) : UINT32_MAX;
+                        n[2] = y > 0 ? (uint32_t)(i - nz) : UINT32_MAX;
+                        n[3] = y + 1 < e->size_y ? (uint32_t)(i + nz) : UINT32_MAX;
+                        n[4] = z > 0 ? (uint32_t)(i - 1U) : UINT32_MAX;
+                        n[5] = z + 1 < e->size_z ? (uint32_t)(i + 1U) : UINT32_MAX;
+                    }
+                }
+            }
+        }
+    }
     return 0;
 }
 
@@ -181,6 +204,7 @@ void evaluator_destroy(Evaluator *e) {
     free(e->visited);
     free(e->is_accessible);
     free(e->stack);
+    free(e->neighbors);
     memset(e, 0, sizeof(*e));
 }
 
@@ -257,14 +281,27 @@ static int count_casing_neighbors(const Evaluator *e, int x, int y, int z) {
          + (int)!in_bounds(e, x, y, z + 1);
 }
 
+static inline void accessibility_seed(Evaluator *e, int compatible,
+    unsigned char tag, size_t index, size_t *tail) {
+    const int tile = e->state[index];
+    if ((tile == TILE_AIR || tile == compatible) && e->visited[index] != tag) {
+        e->visited[index] = tag;
+        e->stack[(*tail)++] = index;
+    }
+}
+
 static void compute_cooler_accessibility(Evaluator *e) {
-    enum { ACTIVE_COOLER_TYPES = TILE_CELL - TILE_ACTIVE_BASE };
-    static const int dx[6] = {-1, 1, 0, 0, 0, 0};
-    static const int dy[6] = {0, 0, -1, 1, 0, 0};
-    static const int dz[6] = {0, 0, 0, 0, -1, 1};
+    enum { ACTIVE_COOLER_TYPES = TILE_CELL - TILE_ACTIVE_BASE, NEIGHBOR_COUNT = 6 };
     unsigned char present[ACTIVE_COOLER_TYPES] = {0U};
+    const size_t sx = (size_t)e->size_x;
+    const size_t sy = (size_t)e->size_y;
+    const size_t sz = (size_t)e->size_z;
+    const size_t plane = sy * sz;
 
     memset(e->is_accessible, 0, e->volume * sizeof(*e->is_accessible));
+    /* A single clear gives each active cooler type its own nonzero visit tag. */
+    memset(e->visited, 0, e->volume * sizeof(*e->visited));
+
     for (size_t i = 0U; i < e->volume; ++i) {
         const int tile = e->state[i];
         if (tile >= TILE_ACTIVE_BASE && tile < TILE_CELL)
@@ -274,39 +311,67 @@ static void compute_cooler_accessibility(Evaluator *e) {
     for (int type = 0; type < ACTIVE_COOLER_TYPES; ++type) {
         if (!present[type]) continue;
         const int compatible = TILE_ACTIVE_BASE + type;
-        memset(e->visited, 0, e->volume * sizeof(*e->visited));
+        const unsigned char tag = (unsigned char)(type + 1);
+        size_t head = 0U, tail = 0U;
 
-        for (size_t start = 0U; start < e->volume; ++start) {
-            if (e->state[start] != compatible || e->visited[start]) continue;
+        for (size_t y = 0U; y < sy; ++y) {
+            for (size_t z = 0U; z < sz; ++z) {
+                accessibility_seed(e, compatible, tag, y * sz + z, &tail);
+                if (sx > 1U)
+                    accessibility_seed(e, compatible, tag, (sx - 1U) * plane + y * sz + z, &tail);
+            }
+        }
+        for (size_t x = 0U; x < sx; ++x) {
+            for (size_t z = 0U; z < sz; ++z) {
+                accessibility_seed(e, compatible, tag, x * plane + z, &tail);
+                if (sy > 1U)
+                    accessibility_seed(e, compatible, tag, x * plane + (sy - 1U) * sz + z, &tail);
+            }
+        }
+        for (size_t x = 0U; x < sx; ++x) {
+            for (size_t y = 0U; y < sy; ++y) {
+                accessibility_seed(e, compatible, tag, x * plane + y * sz, &tail);
+                if (sz > 1U)
+                    accessibility_seed(e, compatible, tag, x * plane + y * sz + (sz - 1U), &tail);
+            }
+        }
 
-            size_t head = 0U, tail = 0U;
-            bool reaches_exterior = false;
-            e->visited[start] = 1U;
-            e->stack[tail++] = start;
-            while (head < tail) {
-                const size_t i = e->stack[head++];
-                const int z = (int)(i % (size_t)e->size_z);
-                const size_t q = i / (size_t)e->size_z;
-                const int y = (int)(q % (size_t)e->size_y);
-                const int x = (int)(q / (size_t)e->size_y);
-                for (int d = 0; d < 6; ++d) {
-                    const int nx = x + dx[d], ny = y + dy[d], nz = z + dz[d];
-                    if (!in_bounds(e, nx, ny, nz)) {
-                        reaches_exterior = true;
-                        continue;
-                    }
-                    const size_t ni = state_index(e->settings, nx, ny, nz);
-                    if (e->visited[ni] ||
-                        !is_air_or_compatible(e->state[ni], compatible)) continue;
-                    e->visited[ni] = 1U;
+        while (head < tail) {
+            const size_t i = e->stack[head++];
+            if (e->state[i] == compatible) e->is_accessible[i] = 1U;
+
+            if (e->neighbors) {
+                const uint32_t *neighbors = e->neighbors + i * NEIGHBOR_COUNT;
+                for (int d = 0; d < NEIGHBOR_COUNT; ++d) {
+                    const uint32_t neighbor = neighbors[d];
+                    if (neighbor == UINT32_MAX) continue;
+                    const size_t ni = (size_t)neighbor;
+                    if (e->visited[ni] == tag) continue;
+                    const int tile = e->state[ni];
+                    if (tile != TILE_AIR && tile != compatible) continue;
+                    e->visited[ni] = tag;
                     e->stack[tail++] = ni;
                 }
-            }
-
-            if (reaches_exterior) {
-                for (size_t i = 0U; i < tail; ++i) {
-                    const size_t index = e->stack[i];
-                    if (e->state[index] == compatible) e->is_accessible[index] = 1U;
+            } else {
+                const size_t z = i % sz;
+                const size_t q = i / sz;
+                const size_t y = q % sy;
+                const size_t x = q / sy;
+                const size_t candidates[NEIGHBOR_COUNT] = {
+                    x > 0U ? i - plane : SIZE_MAX,
+                    x + 1U < sx ? i + plane : SIZE_MAX,
+                    y > 0U ? i - sz : SIZE_MAX,
+                    y + 1U < sy ? i + sz : SIZE_MAX,
+                    z > 0U ? i - 1U : SIZE_MAX,
+                    z + 1U < sz ? i + 1U : SIZE_MAX
+                };
+                for (int d = 0; d < NEIGHBOR_COUNT; ++d) {
+                    const size_t ni = candidates[d];
+                    if (ni == SIZE_MAX || e->visited[ni] == tag) continue;
+                    const int tile = e->state[ni];
+                    if (tile != TILE_AIR && tile != compatible) continue;
+                    e->visited[ni] = tag;
+                    e->stack[tail++] = ni;
                 }
             }
         }
