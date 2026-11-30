@@ -154,7 +154,7 @@ static void init_weights(double *w, size_t count, size_t fan_in, Pcg32 *rng) {
 static void initialize_coefficients(Net *net, Pcg32 *rng) {
     const NetLayout *l = &net->layout;
     const size_t nf = (size_t)net->n_features;
-    /* Biases stay zero (calloc). */
+
     init_weights(net->coefficients + l->w1, (size_t)NET_H1 * nf, nf, rng);
     init_weights(net->coefficients + l->w2, (size_t)NET_H2 * NET_H1, NET_H1, rng);
     init_weights(net->coefficients + l->w3, NET_H2, NET_H2, rng);
@@ -203,8 +203,7 @@ static int make_features(const Net *net, const Sample *sample, const Settings *s
         }
     }
     const size_t stats = (size_t)(net->map_size * 2 - 1);
-    /* Block histograms, invalid-block histograms, then power, heat and cooling
-     * statistics are normalized by volume; duty cycle and efficiency are not. */
+
     features[stats + 0U] = sample->value.power_mult;
     features[stats + 1U] = sample->value.heat_mult;
     features[stats + 2U] = sample->value.cooling / settings->fuel_base_heat;

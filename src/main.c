@@ -29,6 +29,7 @@ typedef struct {
     bool timeout_set;
     bool oom_set;
     bool seed_set;
+    bool gpu_set;
     uint64_t seed;
     double timeout_seconds;
     double oom_mib;
@@ -67,7 +68,10 @@ static void print_help(FILE *stream) {
         "      --fuel-type NAME     Override fuel_base_power and fuel_base_heat using\n"
         "                            a named fuel preset. Invalid names list all presets.\n"
         "      --preset NAME        Override INI cooling rates.\n"
-        "                            Valid presets: default, e2e, po3.\n\n"
+        "                            Valid presets: default, e2e, po3.\n"
+        "      --gpu                Attempt OpenCL acceleration for batched candidate\n"
+        "                            evaluation and the spatial evaluator; fall back to CPU\n"
+        "                            when no compatible GPU is available.\n\n"
         "Output:\n"
         "  Progress, diagnostics, the best layer-by-layer reactor preview, and the\n"
         "  final metrics summary are written to stderr.\n"
@@ -76,6 +80,7 @@ static void print_help(FILE *stream) {
         "  fissionopt --ini reactor.ini --timeout 3600\n"
         "  fissionopt --ini reactor.ini --oom 1024 --state run.state\n"
         "  fissionopt --ini reactor.ini --heuristic tabu --seed 42\n"
+        "  fissionopt --ini reactor.ini --heuristic mga --gpu\n"
         "  fissionopt --continue run.state --timeout 600\n"
         "  fissionopt --ini-template > reactor.ini\n",
         stream);
@@ -106,6 +111,8 @@ static bool print_option_help(FILE *stream, const char *option) {
     } else if (!strcmp(option, "--preset") || !strcmp(option, "preset")) {
         (void)fputs("--preset NAME\nOverride all 30 cooling rates from the INI configuration.\n", stream);
         print_cooling_presets(stream);
+    } else if (!strcmp(option, "--gpu") || !strcmp(option, "gpu")) {
+        (void)fputs("--gpu\nAttempt OpenCL acceleration for batched candidate evaluation and the spatial evaluator. Cooler-accessibility flood fill, the neural network, and search algorithms remain on the CPU. If no compatible OpenCL GPU is available, or GPU execution fails, FissionOpt falls back to the CPU evaluator.\n", stream);
     } else {
         (void)fprintf(stderr, "error: unknown help option '%s'\nUse --help to list valid options.\n", option);
         return false;
@@ -166,6 +173,14 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
         }
         if (!strcmp(arg, "--ini-template")) {
             options->ini_template = true;
+            continue;
+        }
+        if (!strcmp(arg, "--gpu")) {
+            if (options->gpu_set) {
+                (void)fputs("error: --gpu specified more than once\n", stderr);
+                return -1;
+            }
+            options->gpu_set = true;
             continue;
         }
         if (!strcmp(arg, "--ini") || !strcmp(arg, "--continue") || !strcmp(arg, "--state") ||
@@ -242,7 +257,7 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
     if (options->ini_template) {
         if (options->ini_path || options->continue_path || options->state_explicit || options->timeout_set ||
             options->oom_set || options->heuristic_set || options->fuel_type_set ||
-            options->cooling_preset_set || options->seed_set) {
+            options->cooling_preset_set || options->seed_set || options->gpu_set) {
             (void)fputs("error: --ini-template cannot be combined with other options\n", stderr);
             return -1;
         }
@@ -476,10 +491,17 @@ int main(int argc, char **argv) {
         }
         const Heuristic heuristic = cli.heuristic_set ? cli.heuristic : HEURISTIC_SA;
         const uint64_t seed = cli.seed_set ? cli.seed : DEFAULT_SEED;
-        if (opt_init_heuristic(&opt, &settings, seed, heuristic)) {
+        if (opt_init_heuristic_with_gpu(&opt, &settings, seed, heuristic,
+                cli.gpu_set, error, sizeof(error))) {
             (void)fputs("error: failed to initialize optimizer or selected heuristic\n", stderr);
             return 1;
         }
+        if (cli.gpu_set && error[0])
+            (void)fprintf(stderr, "warning: --gpu unavailable (%s); using CPU evaluator\n", error);
+    }
+    if (cli.continue_path && cli.gpu_set &&
+        evaluator_gpu_init(&opt.evaluator, error, sizeof(error))) {
+        (void)fprintf(stderr, "warning: --gpu unavailable (%s); using CPU evaluator\n", error);
     }
 
     const double start = monotonic_seconds();
@@ -489,10 +511,11 @@ int main(int argc, char **argv) {
     int exit_status = 0;
     double last_loss = NAN;
 
-    (void)fprintf(stderr, "fissionopt: %s, heuristic=%s, seed=%" PRIu64 ", %dx%dx%d, neural-net=%s, fuel=[%.10g, %.10g], checkpoint=%s\n",
+    (void)fprintf(stderr, "fissionopt: %s, heuristic=%s, seed=%" PRIu64 ", %dx%dx%d, neural-net=%s, gpu=%s, fuel=[%.10g, %.10g], checkpoint=%s\n",
         cli.continue_path ? "resumed" : "started", heuristic_name(opt.heuristic), opt.seed,
         settings.size_x, settings.size_y, settings.size_z,
-        opt.net ? "enabled" : "disabled", settings.fuel_base_power, settings.fuel_base_heat, cli.state_path);
+        opt.net ? "enabled" : "disabled", evaluator_gpu_enabled(&opt.evaluator) ? "OpenCL" : "off",
+        settings.fuel_base_power, settings.fuel_base_heat, cli.state_path);
 
     if (stop_signal == SIGINT) stop_reason = "SIGINT";
     else if (stop_signal == SIGTERM) stop_reason = "SIGTERM";

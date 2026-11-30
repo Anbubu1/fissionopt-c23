@@ -55,6 +55,7 @@ The objective is `power`, `breeder`, or `efficiency`. Boolean values accept `tru
 | `--seed U64` | Set the decimal unsigned 64-bit PRNG seed for a new run (default `5489`). |
 | `--fuel-type NAME` | Override INI fuel power/heat using a named preset. |
 | `--preset NAME` | Override INI cooling rates using `default` (default), `e2e`, or `po3`. |
+| `--gpu` | Attempt OpenCL acceleration for batched candidate evaluation and the spatial evaluator; fall back to CPU if unavailable. |
 
 Only one of `--ini` and `--continue` may be specified. A checkpoint is written when timeout, OOM, SIGINT, SIGTERM, or an optimizer error stops the run.
 
@@ -81,10 +82,18 @@ The `[heuristics]` defaults are: initialization occupancy 0.40–0.80, family we
 
 `--preset NAME` replaces all 30 passive and active cooler rates from the INI file after it has been loaded. The accepted names are `default`, `e2e`, and `po3`; the default is `default` even when the option is omitted. Consequently, custom `[cooling]` values in the INI file are replaced by the selected preset. Run `--help --preset` to list the valid cooling presets, or `--help --fuel-type` to list every valid fuel preset. Cooling presets can be used with `--ini`, not `--continue`.
 
+## GPU evaluation
+
+`--gpu` attempts to load an OpenCL GPU at runtime and uses it for the spatial evaluator stages and independent candidate batches. The cooler-accessibility flood fill remains on the CPU; the neural network and optimization/search logic are not moved to the GPU. The backend requires an OpenCL GPU exposing `cl_khr_fp64`. OpenCL headers and SDKs are not build dependencies. If the loader/device is unavailable or runtime execution fails, FissionOpt reports a warning and continues with the CPU evaluator. Use `gpu=OpenCL` in the run header to confirm that the backend initialized successfully.
+
 ## Benchmark
 
-Run `make benchmark` to execute MLP, SA, MGA, and Tabu Search sequentially with the same settings and seed. Each run uses `--timeout 600 --oom 1024`, starts from a fresh initialization, and writes its own checkpoint and combined output log under `benchmark-results/`. Set `BENCHMARK_SEED` to select a reproducible seed, for example `make benchmark BENCHMARK_SEED=42` (default `5489`).
+Run `make benchmark` to execute MLP, SA, MGA, and Tabu Search with CPU evaluation, followed by the same four heuristics with `--gpu`. Each run uses `--timeout 600 --oom 1024`, starts from a fresh initialization, and writes its own checkpoint and output log under `benchmark-results/`; GPU logs and checkpoints use the `*-gpu` suffix. The GPU tests still run when no compatible GPU is present, in which case they measure the CPU fallback. Set `BENCHMARK_SEED` to select a reproducible seed, for example `make benchmark BENCHMARK_SEED=42`.
 
 ## Other
 
 Release binaries do not contain the `-march=native` flag during compilation for compatibility. If wanted, compile the project with those flags.
+
+### GPU profiling
+
+Set `FISSIONOPT_GPU_PROFILE=1` when running with `--gpu` to enable OpenCL event profiling. At shutdown, FissionOpt prints accumulated device time for uploads, each evaluator kernel, downloads, and the queue-completion wait. Profiling is disabled by default so normal GPU runs do not pay the event-query overhead. The cooling-rate table is uploaded once per device-buffer allocation, GPU transfers are queued asynchronously and synchronized once after the batch, and the host-side packing/result buffers are retained for reuse.

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -87,9 +86,22 @@ typedef struct {
     uint64_t inc;
 } Pcg32;
 
+struct GpuBackend;
+
+typedef struct {
+    int *states;
+    int *accessible;
+    int *invalid_flags;
+    double *metrics;
+    size_t total_capacity;
+    size_t batch_capacity;
+} GpuHostBuffers;
+
 typedef struct {
     int size_x, size_y, size_z;
     size_t volume;
+    struct GpuBackend *gpu;
+    GpuHostBuffers gpu_host;
     int *mults;
     int *rules;
     unsigned char *is_active;
@@ -119,6 +131,8 @@ typedef struct {
     Net *net;
     Sample *population;
     size_t population_count;
+    Sample *batch_candidates;
+    size_t batch_capacity;
     int *tabu_tile;
     uint64_t *tabu_until;
     size_t tabu_capacity;
@@ -152,6 +166,14 @@ void evaluation_destroy(Evaluation *evaluation);
 int evaluator_init(Evaluator *evaluator, const Settings *settings);
 void evaluator_destroy(Evaluator *evaluator);
 int evaluator_run(Evaluator *evaluator, const int *state, Evaluation *result);
+int evaluator_run_batch(Evaluator *evaluator, const int *const *states,
+    Evaluation *const *results, size_t count);
+int evaluator_gpu_init(Evaluator *evaluator, char *error, size_t error_size);
+void evaluator_gpu_destroy(Evaluator *evaluator);
+bool evaluator_gpu_enabled(const Evaluator *evaluator);
+int evaluator_gpu_run_batch(Evaluator *evaluator, const int *states,
+    const int *accessible, size_t count, double *metrics, int *invalid_flags,
+    char *error, size_t error_size);
 
 int sample_init(Sample *sample, const Settings *settings);
 void sample_destroy(Sample *sample);
@@ -159,12 +181,14 @@ int sample_copy(Sample *dst, const Sample *src, const Settings *settings);
 
 int opt_init(Opt *opt, const Settings *settings, uint64_t seed);
 int opt_init_heuristic(Opt *opt, const Settings *settings, uint64_t seed, Heuristic heuristic);
+int opt_init_heuristic_with_gpu(Opt *opt, const Settings *settings,
+    uint64_t seed, Heuristic heuristic, bool use_gpu,
+    char *gpu_error, size_t gpu_error_size);
 const char *heuristic_name(Heuristic heuristic);
 void opt_destroy(Opt *opt);
 int opt_step(Opt *opt, double *loss_out);
 const char *tile_name(int tile);
 
-/* Built-in 3-layer MLP (features -> 128 -> 64 -> 1) with analytic backpropagation. */
 int net_create(Net **out, int n_features, Pcg32 *rng);
 int net_configure_map(Net *net, const Settings *settings);
 void net_destroy(Net *net);
@@ -178,7 +202,6 @@ size_t net_feature_count(const Net *net);
 int net_save(FILE *stream, const Net *net);
 int net_load(FILE *stream, Net **out, int n_features);
 
-/* INI and checkpoint interfaces. */
 int load_ini_file(const char *path, Settings *settings, char *error, size_t error_size);
 int settings_set_fuel_type(Settings *settings, const char *fuel_type, char *error, size_t error_size);
 int settings_set_cooling_preset(Settings *settings, const char *preset, char *error, size_t error_size);

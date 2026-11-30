@@ -403,8 +403,7 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         opt_destroy(opt);
         goto done;
     }
-    /* Best layouts are cleaned and re-evaluated before being checkpointed;
-       the restored metrics therefore come from the exact stored layout. */
+
     opt->n_episode = meta.n_episode;
     opt->n_stage = meta.n_stage;
     opt->n_iteration = meta.n_iteration;

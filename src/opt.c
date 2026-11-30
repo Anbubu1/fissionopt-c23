@@ -8,9 +8,52 @@ static size_t volume_of(const Settings *s) {
     return (size_t)s->size_x * (size_t)s->size_y * (size_t)s->size_z;
 }
 
+static void count_evaluations(Opt *opt, uint64_t count) {
+    if (UINT64_MAX - opt->total_evaluations < count)
+        opt->total_evaluations = UINT64_MAX;
+    else
+        opt->total_evaluations += count;
+}
+
 static int evaluate_sample(Opt *opt, Sample *sample) {
-    if (opt->total_evaluations != UINT64_MAX) ++opt->total_evaluations;
+    count_evaluations(opt, 1U);
     return evaluator_run(&opt->evaluator, sample->state, &sample->value);
+}
+
+static int ensure_batch_capacity(Opt *opt, size_t count) {
+    if (count <= opt->batch_capacity) return 0;
+    if (count > SIZE_MAX / sizeof(*opt->batch_candidates)) return -1;
+    Sample *items = realloc(opt->batch_candidates, count * sizeof(*items));
+    if (!items) return -1;
+    opt->batch_candidates = items;
+    for (size_t i = opt->batch_capacity; i < count; ++i) {
+        memset(&opt->batch_candidates[i], 0, sizeof(opt->batch_candidates[i]));
+        if (sample_init(&opt->batch_candidates[i], opt->settings)) return -1;
+        opt->batch_capacity = i + 1U;
+    }
+    return 0;
+}
+
+static int evaluate_sample_batch(Opt *opt, Sample *samples, size_t count) {
+    if (!count) return 0;
+    if (count > SIZE_MAX / sizeof(const int *) ||
+        count > SIZE_MAX / sizeof(Evaluation *)) return -1;
+    const int **states = malloc(count * sizeof(*states));
+    Evaluation **values = malloc(count * sizeof(*values));
+    if (!states || !values) {
+        free(states);
+        free(values);
+        return -1;
+    }
+    for (size_t i = 0U; i < count; ++i) {
+        states[i] = samples[i].state;
+        values[i] = &samples[i].value;
+    }
+    count_evaluations(opt, (uint64_t)count);
+    const int result = evaluator_run_batch(&opt->evaluator, states, values, count);
+    free(states);
+    free(values);
+    return result;
 }
 
 static bool feasible(const Opt *opt, const Evaluation *x) {
@@ -95,10 +138,6 @@ static int choose_random_allowed_tile_except(Opt *opt, const Sample *sample, int
 
 static int mutate_fuel_line(Opt *opt, Sample *sample);
 
-/* Initialization deliberately samples by tile family rather than uniformly
-   across all 32 non-air tile IDs. A uniform tile draw overwhelmingly favours
-   coolers (30 of the 32 IDs), leaving too few fuel cells and moderators for
-   useful starting geometries. */
 static int choose_initial_tile(Opt *opt, const Sample *sample, int n_sym) {
     int available_coolers[TILE_CELL];
     size_t cooler_count = 0U;
@@ -160,7 +199,7 @@ static void swap_samples(Sample *a, Sample *b) {
     b->value = value_tmp;
 }
 
-static int randomize_sample(Opt *opt, Sample *sample) {
+static int randomize_sample_unscored(Opt *opt, Sample *sample) {
     const Settings *s = opt->settings;
     shuffle_coords(opt);
     memcpy(sample->limit, s->limit, sizeof(sample->limit));
@@ -177,13 +216,16 @@ static int randomize_sample(Opt *opt, Sample *sample) {
         sample->limit[new_tile] -= n_sym;
         set_tile_with_sym(opt, sample, c.x, c.y, c.z, new_tile);
     }
-    /* One quarter of random starts receive a small fuel/moderator seed. This
-       supplies a minority of structurally informed starts without making the
-       whole population converge on the same initial geometry. */
+
     if (pcg32_bounded(&opt->rng, 4U) == 0U) {
         const int line_seeds = 1 + (int)pcg32_bounded(&opt->rng, 2U);
         for (int i = 0; i < line_seeds; ++i) (void)mutate_fuel_line(opt, sample);
     }
+    return 0;
+}
+
+static int randomize_sample(Opt *opt, Sample *sample) {
+    if (randomize_sample_unscored(opt, sample)) return -1;
     return evaluate_sample(opt, sample);
 }
 
@@ -202,9 +244,6 @@ static double heuristic_fitness(const Opt *opt, const Sample *sample) {
         return score - violation * (1.0 + fabs(score)) * penalty;
     }
 
-    /* Preserve the requested objective as the dominant term, but break exact
-       score plateaus in favour of fewer inactive moderators and less unused
-       cooling. This is intentionally too small to trade away real output. */
     return feasible_fitness(opt, &sample->value);
 }
 
@@ -214,11 +253,9 @@ static double secondary_waste(const Settings *settings, const Evaluation *value)
 }
 
 static int update_best(Opt *opt, const Sample *candidate) {
-    /* Child 4 is reserved as incumbent-cleanup scratch space. Ranking the
-       cleaned candidate matters because removing an inactive block can open
-       an accessibility path and change the final cooling/duty-cycle metrics. */
     Sample *cleaned = &opt->children[3];
     if (sample_copy(cleaned, candidate, opt->settings)) return -1;
+    bool removed_invalid_tile = false;
     for (size_t i = 0; i < cleaned->value.invalid_count; ++i) {
         const Coord c = cleaned->value.invalid_tiles[i];
         const size_t index = state_index(opt->settings, c.x, c.y, c.z);
@@ -226,9 +263,14 @@ static int update_best(Opt *opt, const Sample *candidate) {
         if (tile != TILE_AIR) {
             ++cleaned->limit[tile];
             cleaned->state[index] = TILE_AIR;
+            removed_invalid_tile = true;
         }
     }
-    if (evaluator_run(&opt->evaluator, cleaned->state, &cleaned->value)) return -1;
+
+    if (removed_invalid_tile) {
+        count_evaluations(opt, 1U);
+        if (evaluator_run(&opt->evaluator, cleaned->state, &cleaned->value)) return -1;
+    }
     if (!feasible(opt, &cleaned->value)) return 0;
 
     const double candidate_score = raw_fitness(opt, &cleaned->value);
@@ -249,9 +291,6 @@ static bool coord_in_box(Coord c, const int lo[3], const int hi[3]) {
         c.z >= lo[2] && c.z <= hi[2];
 }
 
-/* Rebuild block counters after crossover. When a mixed child exceeds a finite
-   inventory, trim inherited blocks outside the donor's spatial module first.
-   This preserves useful fuel/moderator/cooler subassemblies whenever possible. */
 static int rebuild_sample_limits(Opt *opt, Sample *sample,
         const int donor_lo[3], const int donor_hi[3]) {
     const Settings *s = opt->settings;
@@ -268,8 +307,6 @@ static int rebuild_sample_limits(Opt *opt, Sample *sample,
     shuffle_coords(opt);
     for (int tile = 0; tile < TILE_COUNT; ++tile) {
         if (s->limit[tile] < 0) continue;
-        /* Pass zero removes from outside the inherited module; pass one is a
-           last resort when the donor module itself exceeds the inventory. */
         for (int pass = 0; pass < 2 && sample->limit[tile] < 0; ++pass) {
             for (size_t i = 0; sample->limit[tile] < 0 && i < opt->allowed_count; ++i) {
                 const Coord c = opt->allowed_coords[i];
@@ -300,8 +337,6 @@ static size_t weighted_choice(Opt *opt, const double *weights, size_t count) {
 }
 
 static void update_operator_weight(double *weight, double reward) {
-    /* Keep a long memory of operator quality, but cap the range so one early
-       lucky result cannot permanently starve the other operators. */
     if (reward < 0.10) reward = 0.10;
     if (reward > 8.0) reward = 8.0;
     *weight = 0.90 * *weight + 0.10 * reward;
@@ -314,10 +349,6 @@ static bool coordinate_in_bounds(const Settings *s, int x, int y, int z) {
         z >= 0 && z < s->size_z;
 }
 
-/* Swap complete symmetry orbits. The capacity check accounts for different
-   orbit sizes (for example, a centre-plane orbit versus an off-centre orbit),
-   so this move preserves inventory feasibility rather than assuming the two
-   orbit sizes are equal. */
 static int mutate_swap_orbits(Opt *opt, Sample *sample) {
     if (opt->allowed_count < 2U) return 0;
     const Settings *s = opt->settings;
@@ -353,9 +384,6 @@ static int mutate_swap_orbits(Opt *opt, Sample *sample) {
     return 0;
 }
 
-/* Change a small connected group of symmetry orbits in one evaluated move.
-   This provides a controlled escape from layouts that require coordinated
-   changes but would be difficult to traverse one block at a time. */
 static int mutate_cluster(Opt *opt, Sample *sample) {
     enum { MAX_CLUSTER = 6 };
     const Coord center = opt->allowed_coords[(size_t)pcg32_bounded(&opt->rng,
@@ -365,9 +393,6 @@ static int mutate_cluster(Opt *opt, Sample *sample) {
     selected[0] = center;
     const size_t target = 2U + (size_t)pcg32_bounded(&opt->rng, MAX_CLUSTER - 1U);
 
-    /* Grow a six-connected cluster instead of sampling an arbitrary set of
-       coordinates from the centre's 3x3x3 box. Reservoir sampling selects
-       uniformly from the current frontier without allocating a candidate list. */
     while (selected_count < target) {
         Coord chosen = {0, 0, 0};
         size_t frontier_count = 0U;
@@ -407,10 +432,6 @@ static int mutate_cluster(Opt *opt, Sample *sample) {
     return changed != 0;
 }
 
-/* Replace a cooler without disturbing the surrounding fuel/moderator layout.
-   Prefer cooler candidates whose local activation conditions match the
-   evaluator's adjacency rules, while retaining a random fallback for sites
-   that do not match one of the guided normal-cooler patterns. */
 static size_t guided_cooler_candidates(Opt *opt, const Sample *sample, Coord c,
     int *candidates, size_t capacity);
 
@@ -468,9 +489,6 @@ static int mutate_cooler(Opt *opt, Sample *sample) {
     return 1;
 }
 
-/* Relocate an existing cooler orbit into an air orbit. Because symmetry
-   orbits can represent different numbers of physical blocks, account for
-   their multiplicity before committing the move. */
 static int mutate_cooler_relocation(Opt *opt, Sample *sample) {
     const Settings *s = opt->settings;
     enum { MAX_ATTEMPTS = 32 };
@@ -503,9 +521,6 @@ static int mutate_cooler_relocation(Opt *opt, Sample *sample) {
         if (s->limit[tile] >= 0 && remaining < 0)
             continue;
 
-        /* Even unlimited inventories retain a negative remaining-count
-           counter (configured -1 minus placed blocks) for checkpoint
-           consistency, so update it for every relocation. */
         sample->limit[tile] = (int)remaining;
         set_tile_with_sym(opt, sample, from.x, from.y, from.z, TILE_AIR);
         set_tile_with_sym(opt, sample, to.x, to.y, to.z, tile);
@@ -514,9 +529,6 @@ static int mutate_cooler_relocation(Opt *opt, Sample *sample) {
     return 0;
 }
 
-/* Build a cell--moderator--cell ray along a canonical positive axis. Before
-   applying the change, verify all tile inventories so a failed proposal never
-   leaves a partially modified candidate. */
 static int mutate_fuel_line(Opt *opt, Sample *sample) {
     enum { MAX_LINE_TILES = FISSION_NEUTRON_REACH + 2, MAX_ATTEMPTS = 24 };
     const Settings *s = opt->settings;
@@ -605,9 +617,6 @@ static int apply_search_move(Opt *opt, Sample *sample, size_t move,
     return changed;
 }
 
-/* Keep the proposal acceptance rate near a useful target. A bounded
-   multiplicative controller adapts to score scale and move size without
-   requiring a hand-tuned cooling schedule for every reactor configuration. */
 static void adapt_search_temperature(Opt *opt, double target_acceptance) {
     if (opt->sa_window_steps < (uint64_t)opt->settings->sa_acceptance_window) return;
     const double rate = (double)opt->sa_window_accepted /
@@ -665,9 +674,6 @@ static size_t guided_cooler_candidates(Opt *opt, const Sample *sample, Coord c,
         + (int)!coordinate_in_bounds(opt->settings, c.x, c.y, c.z - 1)
         + (int)!coordinate_in_bounds(opt->settings, c.x, c.y, c.z + 1);
 
-    /* These choices follow the evaluator's actual local activation rules.
-       Normal coolers are used here so this operator does not introduce the
-       separate accessibility requirement of the active variants. */
     if (near_cell) {
         (void)append_guided_tile_candidate(opt, sample, c, TILE_WATER,
             candidates, &count, capacity);
@@ -797,9 +803,6 @@ static int mga_crossover(Opt *opt, Sample *child, const Sample *a, const Sample 
     int lo[3], hi[3];
 
     if (sample_copy(child, a, s)) return -1;
-    /* Copy a bounded 3-D module from the second parent rather than a global
-       half-space. This is more likely to retain complete local arrangements
-       of cells, moderator runs, and neighbouring coolers. */
     for (int axis = 0; axis < 3; ++axis) {
         const int available = dimensions[axis] - starts[axis];
         int span = available;
@@ -855,25 +858,29 @@ static int calibrate_sa_temperature(Opt *opt) {
     const int calibration_samples = opt->settings->sa_calibration_samples;
     double drops[FISSION_SA_MAX_CALIBRATION_SAMPLES];
     size_t drop_count = 0U;
-    Sample *candidate = &opt->children[0];
+    size_t candidate_count = 0U;
+    if (ensure_batch_capacity(opt, (size_t)calibration_samples)) return -1;
 
-    /* Give each move family an equal calibration budget. A purely random
-       operator draw can otherwise miss rare structural moves entirely. */
     const int base_samples = calibration_samples / (int)FISSION_SA_OPERATORS;
     const int remainder = calibration_samples % (int)FISSION_SA_OPERATORS;
     for (size_t move = 0U; move < FISSION_SA_OPERATORS; ++move) {
         const int move_samples = base_samples + ((int)move < remainder ? 1 : 0);
         for (int sample_index = 0; sample_index < move_samples; ++sample_index) {
+            Sample *candidate = &opt->batch_candidates[candidate_count];
             if (sample_copy(candidate, &opt->parent, opt->settings)) return -1;
             if (!apply_search_move(opt, candidate, move, nullptr)) continue;
-            if (evaluate_sample(opt, candidate)) return -1;
-            const int improved_best = update_best(opt, candidate);
-            if (improved_best < 0) return -1;
-            const double candidate_fitness = heuristic_fitness(opt, candidate);
-            if (candidate_fitness < opt->parent_fitness &&
-                drop_count < FISSION_SA_MAX_CALIBRATION_SAMPLES) {
-                drops[drop_count++] = opt->parent_fitness - candidate_fitness;
-            }
+            ++candidate_count;
+        }
+    }
+    if (evaluate_sample_batch(opt, opt->batch_candidates, candidate_count)) return -1;
+    for (size_t i = 0U; i < candidate_count; ++i) {
+        Sample *candidate = &opt->batch_candidates[i];
+        const int improved_best = update_best(opt, candidate);
+        if (improved_best < 0) return -1;
+        const double candidate_fitness = heuristic_fitness(opt, candidate);
+        if (candidate_fitness < opt->parent_fitness &&
+            drop_count < FISSION_SA_MAX_CALIBRATION_SAMPLES) {
+            drops[drop_count++] = opt->parent_fitness - candidate_fitness;
         }
     }
 
@@ -882,7 +889,7 @@ static int calibrate_sa_temperature(Opt *opt) {
         qsort(drops, drop_count, sizeof(drops[0]), compare_double);
         typical_drop = drops[drop_count / 2U];
     }
-    opt->sa_initial_temperature = typical_drop / 1.6094379124341003; /* 80% acceptance at the typical loss. */
+    opt->sa_initial_temperature = typical_drop / 1.6094379124341003;
     if (!isfinite(opt->sa_initial_temperature) || opt->sa_initial_temperature < 1e-12)
         opt->sa_initial_temperature = 1e-6 * (1.0 + fabs(opt->parent_fitness));
     opt->sa_temperature = opt->sa_initial_temperature;
@@ -895,6 +902,14 @@ int opt_init(Opt *opt, const Settings *settings, uint64_t seed) {
 }
 
 int opt_init_heuristic(Opt *opt, const Settings *settings, uint64_t seed, Heuristic heuristic) {
+    return opt_init_heuristic_with_gpu(opt, settings, seed, heuristic,
+        false, nullptr, 0U);
+}
+
+int opt_init_heuristic_with_gpu(Opt *opt, const Settings *settings,
+        uint64_t seed, Heuristic heuristic, bool use_gpu,
+        char *gpu_error, size_t gpu_error_size) {
+    if (gpu_error && gpu_error_size) gpu_error[0] = '\0';
     memset(opt, 0, sizeof(*opt));
     if (heuristic < HEURISTIC_MLP || heuristic > HEURISTIC_TABU) return -1;
     opt->settings = settings;
@@ -902,6 +917,9 @@ int opt_init_heuristic(Opt *opt, const Settings *settings, uint64_t seed, Heuris
     opt->seed = seed;
     pcg32_seed(&opt->rng, seed, UINT64_C(0xda3e39cb94b95bdb));
     if (evaluator_init(&opt->evaluator, settings)) goto fail;
+    if (use_gpu && evaluator_gpu_init(&opt->evaluator, gpu_error, gpu_error_size)) {
+
+    }
     const size_t volume = volume_of(settings);
     const int mx = settings->sym_x ? settings->size_x / 2 : 0;
     const int my = settings->sym_y ? settings->size_y / 2 : 0;
@@ -925,8 +943,6 @@ int opt_init_heuristic(Opt *opt, const Settings *settings, uint64_t seed, Heuris
     if (restart(opt)) goto fail;
     if (heuristic == HEURISTIC_MLP && settings->use_neural_net) {
         int n_features = 0;
-        /* two block histograms (minus Air), five evaluator statistics, and
-           four tile families across three coarse spatial shells. */
         int n_mapped = 1;
         for (int i = 0; i < TILE_COUNT; ++i) if (settings->limit[i] != 0) ++n_mapped;
         n_features = n_mapped * 2 - 1 + 5 + FISSION_NET_SPATIAL_FEATURES;
@@ -949,11 +965,13 @@ int opt_init_heuristic(Opt *opt, const Settings *settings, uint64_t seed, Heuris
             ++opt->population_count;
             if (i == 0U) {
                 if (sample_copy(&opt->population[i], &opt->parent, settings)) goto fail;
-            } else if (randomize_sample(opt, &opt->population[i])) {
+            } else if (randomize_sample_unscored(opt, &opt->population[i])) {
                 goto fail;
             }
-            if (update_best(opt, &opt->population[i]) < 0) goto fail;
         }
+        if (evaluate_sample_batch(opt, opt->population, opt->population_count)) goto fail;
+        for (size_t i = 0U; i < opt->population_count; ++i)
+            if (update_best(opt, &opt->population[i]) < 0) goto fail;
         size_t elite = 0U;
         double elite_fitness = heuristic_fitness(opt, &opt->population[0]);
         for (size_t i = 1; i < opt->population_count; ++i) {
@@ -966,25 +984,28 @@ int opt_init_heuristic(Opt *opt, const Settings *settings, uint64_t seed, Heuris
         if (sample_copy(&opt->parent, &opt->population[elite], settings)) goto fail;
         opt->parent_fitness = elite_fitness;
 
-        /* Keep two population members as descendants of the best initial
-           layout. The remaining members stay independently randomized. */
         const size_t derived_count = opt->population_count / 6U;
-        for (size_t i = opt->population_count - derived_count;
-                i < opt->population_count; ++i) {
-            if (sample_copy(&opt->population[i], &opt->parent, settings)) goto fail;
+        const size_t derived_start = opt->population_count - derived_count;
+        if (ensure_batch_capacity(opt, derived_count)) goto fail;
+        for (size_t j = 0U; j < derived_count; ++j) {
+            Sample *candidate = &opt->batch_candidates[j];
+            if (sample_copy(candidate, &opt->parent, settings)) goto fail;
             const size_t point_mutations = 2U +
                 (size_t)pcg32_bounded(&opt->rng, 4U);
             for (size_t mutation = 0U; mutation < point_mutations; ++mutation) {
                 const size_t index = (size_t)pcg32_bounded(&opt->rng,
                     (uint32_t)opt->allowed_count);
-                (void)mutate_coordinate(opt, &opt->population[i],
-                    opt->allowed_coords[index]);
+                (void)mutate_coordinate(opt, candidate, opt->allowed_coords[index]);
             }
             const size_t move = (size_t)pcg32_bounded(&opt->rng,
                 FISSION_SA_OPERATORS);
-            (void)apply_search_move(opt, &opt->population[i], move, nullptr);
-            if (evaluate_sample(opt, &opt->population[i])) goto fail;
-            if (update_best(opt, &opt->population[i]) < 0) goto fail;
+            (void)apply_search_move(opt, candidate, move, nullptr);
+        }
+        if (evaluate_sample_batch(opt, opt->batch_candidates, derived_count)) goto fail;
+        for (size_t j = 0U; j < derived_count; ++j) {
+            if (sample_copy(&opt->population[derived_start + j],
+                    &opt->batch_candidates[j], settings)) goto fail;
+            if (update_best(opt, &opt->population[derived_start + j]) < 0) goto fail;
         }
         elite = 0U;
         elite_fitness = heuristic_fitness(opt, &opt->population[0]);
@@ -1019,6 +1040,9 @@ void opt_destroy(Opt *opt) {
     for (size_t i = 0; i < opt->population_count; ++i)
         sample_destroy(&opt->population[i]);
     free(opt->population);
+    for (size_t i = 0U; i < opt->batch_capacity; ++i)
+        sample_destroy(&opt->batch_candidates[i]);
+    free(opt->batch_candidates);
     free(opt->tabu_tile);
     free(opt->tabu_until);
     for (int i = 0; i < FISSION_N_CHILDREN; ++i) sample_destroy(&opt->children[i]);
@@ -1152,7 +1176,6 @@ static int opt_step_mga(Opt *opt) {
             (uint32_t)opt->allowed_count);
         (void)mutate_coordinate(opt, offspring, opt->allowed_coords[index]);
     }
-    /* Add one coordinated proposal after the ordinary point mutations. */
     const size_t structural_move = (size_t)pcg32_bounded(&opt->rng,
         FISSION_SA_OPERATORS);
     (void)apply_search_move(opt, offspring, structural_move, nullptr);
@@ -1174,7 +1197,7 @@ static int opt_step_mga(Opt *opt) {
     for (size_t i = 0; i < opt->population_count; ++i) {
         const double fitness = heuristic_fitness(opt, &opt->population[i]);
         population_fitness[i] = fitness;
-        if (i == elite) continue; /* Always preserve the current elite. */
+        if (i == elite) continue;
         const double distance = mga_sample_distance(opt, offspring,
             &opt->population[i]);
         if (distance < closest_distance) {
@@ -1196,15 +1219,11 @@ static int opt_step_mga(Opt *opt) {
             (double)opt->allowed_count : 0.0;
     bool replaced = false;
     if (closest != SIZE_MAX && closest_distance <= duplicate_threshold) {
-        /* A near-duplicate only enters by actually improving the existing
-           member; otherwise it contributes no useful genetic material. */
         if (child_fitness > heuristic_fitness(opt, &opt->population[closest])) {
             if (sample_copy(&opt->population[closest], offspring, opt->settings)) return -1;
             replaced = true;
         }
     } else if (worst != SIZE_MAX && child_fitness >= lower_quartile) {
-        /* Novel children may replace a weak member even when they are not the
-           single best candidate, preventing premature population collapse. */
         if (sample_copy(&opt->population[worst], offspring, opt->settings)) return -1;
         replaced = true;
     }
@@ -1227,8 +1246,6 @@ static int opt_step_mga(Opt *opt) {
     else if (opt->n_converge < opt->max_converge) ++opt->n_converge;
 
     if (opt->n_converge >= opt->max_converge) {
-        /* Preserve the elite and vary weaker members from its building blocks.
-           A third are fresh immigrants; the rest are mutated elite descendants. */
         bool already_replaced[FISSION_MGA_POPULATION] = {false};
         const double diversity = mga_population_diversity(opt);
         for (size_t n = 0; n < opt->population_count / 2U; ++n) {
@@ -1291,10 +1308,6 @@ static bool tabu_candidate_blocked(const Opt *opt, const Sample *candidate) {
     return false;
 }
 
-/* Tabu Search evaluates a bounded candidate list at each iteration, chooses
-   the best admissible candidate, and records the inverse assignment for every
-   changed symmetry orbit. Aspiration permits a tabu move when it beats the
-   incumbent global best. */
 static int opt_step_tabu(Opt *opt) {
     Sample *candidate = &opt->children[0];
     Sample *best_admissible = &opt->children[1];
@@ -1316,14 +1329,20 @@ static int opt_step_tabu(Opt *opt) {
     }
 
     const size_t candidate_count = (size_t)opt->settings->tabu_candidates;
+    if (ensure_batch_capacity(opt, candidate_count)) return -1;
+    size_t batch_count = 0U;
     for (size_t attempt = 0U; attempt < candidate_count; ++attempt) {
-        if (sample_copy(candidate, &opt->parent, opt->settings)) return -1;
+        Sample *proposal = &opt->batch_candidates[batch_count];
+        if (sample_copy(proposal, &opt->parent, opt->settings)) return -1;
         const size_t move = attempt < FISSION_SA_OPERATORS
             ? candidate_moves[attempt]
             : (size_t)pcg32_bounded(&opt->rng, FISSION_SA_OPERATORS);
-        if (!apply_search_move(opt, candidate, move, nullptr)) continue;
-        if (evaluate_sample(opt, candidate)) return -1;
-
+        if (!apply_search_move(opt, proposal, move, nullptr)) continue;
+        ++batch_count;
+    }
+    if (evaluate_sample_batch(opt, opt->batch_candidates, batch_count)) return -1;
+    for (size_t attempt = 0U; attempt < batch_count; ++attempt) {
+        candidate = &opt->batch_candidates[attempt];
         const int improved = update_best(opt, candidate);
         if (improved < 0) return -1;
         if (improved) improved_global = true;
@@ -1363,8 +1382,6 @@ static int opt_step_tabu(Opt *opt) {
     const double selected_fitness = found_admissible
         ? admissible_fitness : overall_fitness;
 
-    /* Forbid reverting each changed orbit to the tile it previously held.
-       A random tenure reduces cycling caused by synchronized short cycles. */
     for (size_t i = 0; i < opt->allowed_count; ++i) {
         const Coord c = opt->allowed_coords[i];
         const size_t index = state_index(opt->settings, c.x, c.y, c.z);
@@ -1516,7 +1533,6 @@ int opt_step(Opt *opt, double *loss_out) {
             opt->n_converge = 0;
             if (opt->n_stage == -1) opt->inference_failed = false;
         }
-        /* Parent and selected child have separate allocated buffers; swap contents. */
         swap_samples(&opt->parent, child);
         if (opt->net && opt->n_stage != -1 && net_append_trajectory(opt->net, &opt->parent, s)) return -1;
     }

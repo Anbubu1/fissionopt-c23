@@ -169,6 +169,11 @@ int evaluator_init(Evaluator *e, const Settings *s) {
 }
 
 void evaluator_destroy(Evaluator *e) {
+    evaluator_gpu_destroy(e);
+    free(e->gpu_host.states);
+    free(e->gpu_host.accessible);
+    free(e->gpu_host.invalid_flags);
+    free(e->gpu_host.metrics);
     free(e->mults);
     free(e->rules);
     free(e->is_active);
@@ -252,10 +257,6 @@ static int count_casing_neighbors(const Evaluator *e, int x, int y, int z) {
          + (int)!in_bounds(e, x, y, z + 1);
 }
 
-/* Compute cooler accessibility once per compatible cooler type. A traversal
-   visits each air/compatible-cooler component once, then marks every cooler in
-   that component when it reaches the exterior. This preserves the per-cooler
-   rule while avoiding one full flood fill per active cooler. */
 static void compute_cooler_accessibility(Evaluator *e) {
     enum { ACTIVE_COOLER_TYPES = TILE_CELL - TILE_ACTIVE_BASE };
     static const int dx[6] = {-1, 1, 0, 0, 0, 0};
@@ -323,7 +324,7 @@ static void evaluation_compute(const Settings *s, Evaluation *v) {
     v->efficiency = v->breed ? v->power_mult / (double)v->breed : 1.0;
 }
 
-int evaluator_run(Evaluator *e, const int *state, Evaluation *v) {
+static int evaluator_run_cpu(Evaluator *e, const int *state, Evaluation *v) {
     if (!e || !state || !v) return -1;
     v->invalid_count = 0U;
     v->power_mult = 0.0;
@@ -456,6 +457,140 @@ int evaluator_run(Evaluator *e, const int *state, Evaluation *v) {
     }
     evaluation_compute(e->settings, v);
     return 0;
+}
+
+static int evaluator_gpu_host_reserve(Evaluator *e, size_t count,
+        size_t total, char *error, size_t error_size) {
+    GpuHostBuffers *host = &e->gpu_host;
+    if (total <= host->total_capacity && count <= host->batch_capacity)
+        return 0;
+
+    const size_t wanted_total = total > host->total_capacity ? total : host->total_capacity;
+    const size_t wanted_batch = count > host->batch_capacity ? count : host->batch_capacity;
+    if (wanted_total > SIZE_MAX / sizeof(int) ||
+        wanted_batch > SIZE_MAX / (4U * sizeof(double))) {
+        (void)snprintf(error, error_size, "GPU host batch buffer size overflow");
+        return -1;
+    }
+
+    int *fresh_states = malloc(wanted_total * sizeof(*fresh_states));
+    int *fresh_accessible = malloc(wanted_total * sizeof(*fresh_accessible));
+    int *fresh_invalid = malloc(wanted_total * sizeof(*fresh_invalid));
+    double *fresh_metrics = malloc(wanted_batch * 4U * sizeof(*fresh_metrics));
+    if (!fresh_states || !fresh_accessible || !fresh_invalid || !fresh_metrics) {
+        free(fresh_states);
+        free(fresh_accessible);
+        free(fresh_invalid);
+        free(fresh_metrics);
+        (void)snprintf(error, error_size, "host memory allocation for GPU batch failed");
+        return -1;
+    }
+
+    free(host->states);
+    free(host->accessible);
+    free(host->invalid_flags);
+    free(host->metrics);
+    host->states = fresh_states;
+    host->accessible = fresh_accessible;
+    host->invalid_flags = fresh_invalid;
+    host->metrics = fresh_metrics;
+    host->total_capacity = wanted_total;
+    host->batch_capacity = wanted_batch;
+    return 0;
+}
+
+int evaluator_run_batch(Evaluator *e, const int *const *states,
+        Evaluation *const *results, size_t count) {
+    if (!e || !states || !results || count == 0U || e->volume == 0U) return -1;
+    for (size_t i = 0U; i < count; ++i)
+        if (!states[i] || !results[i]) return -1;
+
+    if (evaluator_gpu_enabled(e)) {
+        char gpu_error[256] = "";
+        bool gpu_ok = false;
+        if (count > SIZE_MAX / e->volume) {
+            (void)snprintf(gpu_error, sizeof(gpu_error),
+                "candidate batch size overflow");
+        } else {
+            const size_t total = count * e->volume;
+            if (total > SIZE_MAX / sizeof(int) ||
+                count > SIZE_MAX / (4U * sizeof(double))) {
+                (void)snprintf(gpu_error, sizeof(gpu_error),
+                    "candidate batch buffer size overflow");
+            } else {
+                if (evaluator_gpu_host_reserve(e, count, total,
+                        gpu_error, sizeof(gpu_error))) {
+                    /* Fall through to the CPU evaluator after disabling OpenCL. */
+                } else {
+                    int *packed_states = e->gpu_host.states;
+                    int *packed_access = e->gpu_host.accessible;
+                    int *invalid_flags = e->gpu_host.invalid_flags;
+                    double *metrics = e->gpu_host.metrics;
+                    bool valid = true;
+                    for (size_t candidate = 0U; candidate < count && valid; ++candidate) {
+                        const size_t offset = candidate * e->volume;
+                        for (size_t i = 0U; i < e->volume; ++i) {
+                            const int tile = states[candidate][i];
+                            if (tile < 0 || tile > TILE_AIR) {
+                                valid = false;
+                                break;
+                            }
+                            packed_states[offset + i] = tile;
+                        }
+                        if (valid && e->settings->ensure_active_cooler_accessible) {
+                            e->state = states[candidate];
+                            compute_cooler_accessibility(e);
+                            for (size_t i = 0U; i < e->volume; ++i)
+                                packed_access[offset + i] = (int)e->is_accessible[i];
+                        }
+                    }
+                    if (!valid) return -1;
+
+                    if (!evaluator_gpu_run_batch(e, packed_states, packed_access,
+                            count, metrics, invalid_flags, gpu_error,
+                            sizeof(gpu_error))) {
+                        const size_t plane = (size_t)e->size_y * (size_t)e->size_z;
+                        for (size_t candidate = 0U; candidate < count; ++candidate) {
+                            Evaluation *v = results[candidate];
+                            const size_t offset = candidate * e->volume;
+                            v->invalid_count = 0U;
+                            v->power_mult = metrics[candidate * 4U];
+                            v->heat_mult = metrics[candidate * 4U + 1U];
+                            v->cooling = metrics[candidate * 4U + 2U];
+                            v->breed = (int)metrics[candidate * 4U + 3U];
+                            for (size_t i = 0U; i < e->volume; ++i) {
+                                if (!invalid_flags[offset + i]) continue;
+                                const int x = (int)(i / plane);
+                                const size_t remainder = i % plane;
+                                const int y = (int)(remainder / (size_t)e->size_z);
+                                const int z = (int)(remainder % (size_t)e->size_z);
+                                if (evaluation_add_invalid(v, x, y, z)) return -1;
+                            }
+                            evaluation_compute(e->settings, v);
+                        }
+                        gpu_ok = true;
+                    }
+                }
+            }
+        }
+
+        if (gpu_ok) return 0;
+        (void)fprintf(stderr,
+            "warning: GPU evaluator failed (%s); disabling GPU and falling back to CPU\n",
+            gpu_error[0] ? gpu_error : "unknown OpenCL error");
+        evaluator_gpu_destroy(e);
+    }
+
+    for (size_t i = 0U; i < count; ++i) {
+        if (evaluator_run_cpu(e, states[i], results[i])) return -1;
+    }
+    return 0;
+}
+
+int evaluator_run(Evaluator *e, const int *state, Evaluation *v) {
+    const int *states[1] = {state};
+    Evaluation *results[1] = {v};
+    return evaluator_run_batch(e, states, results, 1U);
 }
 
 int sample_init(Sample *sample, const Settings *s) {
