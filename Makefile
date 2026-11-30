@@ -48,9 +48,8 @@ clean:
 
 # Runs each maintained heuristic from a clean initialization with identical settings and seed.
 # Each process stops at the first of the 600-second timeout or 1024 MiB RSS cap.
-.PHONY: benchmark benchmark-mlp benchmark-sa benchmark-mga benchmark-alns benchmark-tabu
+.PHONY: benchmark benchmark-mlp benchmark-sa benchmark-mga benchmark-tabu
 
-# ALNS is retained only as a legacy/manual target; it is excluded from the maintained suite.
 benchmark: benchmark-mlp benchmark-sa benchmark-mga benchmark-tabu
 	@echo "All benchmarks complete. Results: $(BENCHMARK_DIR)/*.log"
 
@@ -68,12 +67,6 @@ benchmark-mga: $(TARGET) $(BENCHMARK_INI)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking MGA"
 	@./$(TARGET) --ini $(BENCHMARK_INI) --heuristic mga --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/mga.state >$(BENCHMARK_DIR)/mga.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/mga.log; exit $$status; }
-
-# Deprecated legacy benchmark; not part of the maintained benchmark suite.
-benchmark-alns: $(TARGET) $(BENCHMARK_INI)
-	@mkdir -p $(BENCHMARK_DIR)
-	@echo "Benchmarking ALNS"
-	@./$(TARGET) --ini $(BENCHMARK_INI) --heuristic alns --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/alns.state >$(BENCHMARK_DIR)/alns.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/alns.log; exit $$status; }
 
 benchmark-tabu: $(TARGET) $(BENCHMARK_INI)
 	@mkdir -p $(BENCHMARK_DIR)

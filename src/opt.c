@@ -1479,7 +1479,6 @@ const char *heuristic_name(Heuristic heuristic) {
         case HEURISTIC_MLP: return "mlp";
         case HEURISTIC_SA: return "sa";
         case HEURISTIC_MGA: return "mga";
-        case HEURISTIC_ALNS: return "alns";
         case HEURISTIC_TABU: return "tabu";
         default: return "unknown";
     }

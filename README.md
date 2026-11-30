@@ -50,7 +50,7 @@ The objective is `power`, `breeder`, or `efficiency`. Boolean values accept `tru
 | `--state PATH` | Checkpoint output path. Defaults to `fissionopt.state`, or the `--continue` path when resuming. |
 | `--timeout N` | Stop after N seconds at the next completed optimizer step. |
 | `--oom N` | Stop when RSS reaches N MiB at the next completed optimizer step. |
-| `--heuristic NAME` | Select `mlp` (default), `sa`, `mga`, or `tabu`. `alns` remains available only as a deprecated legacy option. |
+| `--heuristic NAME` | Select `mlp` (default), `sa`, `mga`, or `tabu`. |
 | `--seed U64` | Set the decimal unsigned 64-bit PRNG seed for a new run (default `5489`). |
 | `--fuel-type NAME` | Override INI fuel power/heat using a named preset. |
 
@@ -63,12 +63,11 @@ Only one of `--ini` and `--continue` may be specified. A checkpoint is written w
 - `mlp` (default): the existing MLP-guided optimizer. Neural-network guidance is controlled by `use_neural_net` in the INI file.
 - `sa`: simulated annealing, with temperature calibrated using a stratified sample of every neighbourhood operator, adaptive operator weights, a configurable acceptance-rate controller, and periodic reheating after stagnation. Its move portfolio includes single-orbit changes, symmetry-aware swaps, local clusters, fuel-cell/moderator lines, cooler substitutions, and cooler relocation.
 - `mga`: a memetic genetic algorithm. It maintains a population, uses bounded 3-D module crossover across symmetry orbits, selects parents using fitness rank and exact symmetry-weighted layout novelty, adapts mutation strength to diversity/stagnation, and locally refines offspring using the shared structural neighbourhood portfolio. Inventory repair preferentially trims blocks outside an inherited module.
-- `alns` (deprecated): retained for legacy checkpoint and explicit-command compatibility, but excluded from the maintained benchmark suite and no longer an optimisation target.
 - `tabu`: short-term-memory Tabu Search. It evaluates a bounded candidate list from the shared structural neighbourhood portfolio, prohibits immediate reversal of changed symmetry-orbit assignments using randomized tabu tenures, and uses an aspiration rule when a tabu move improves the global best. A diversification restart follows prolonged stagnation.
 
 All heuristics use mixed-density initial layouts with independently configurable cooler, fuel-cell, and moderator family weights. Infeasible configurations receive a normalized heat-violation penalty that increases with stagnation; feasible score ties prefer fewer inactive blocks and less excess cooling. MGA diversity is measured over every symmetry orbit and weighted by the number of physical blocks represented by each orbit. The four maintained heuristics use the same evaluator, objective, symmetry rules, tile limits, and feasibility constraints. Progress and final summaries report complete reactor evaluations as well as optimizer steps; use evaluation counts when comparing strategies because an MLP step can include neural-network training without evaluating another reactor.
 
-The selected heuristic and its search state are stored in checkpoints, including the MGA population, SA operator weights and acceptance controller, and Tabu Search memory. Legacy ALNS checkpoints remain readable only where their saved format is otherwise compatible. This update advances the checkpoint format to version 9; version 8 and earlier checkpoints must be regenerated rather than resumed with this build. A resumed run restores its saved heuristic, heuristic settings, and PRNG state; supplying `--heuristic` with `--continue` is allowed only when it matches the checkpoint. `--seed` applies only to new `--ini` runs and is rejected with `--continue`.
+The selected heuristic and its search state are stored in checkpoints, including the MGA population, SA operator weights and acceptance controller, and Tabu Search memory. This update advances the checkpoint format to version 9; version 8 and earlier checkpoints must be regenerated rather than resumed with this build. A resumed run restores its saved heuristic, heuristic settings, and PRNG state; supplying `--heuristic` with `--continue` is allowed only when it matches the checkpoint. `--seed` applies only to new `--ini` runs and is rejected with `--continue`.
 
 The `[heuristics]` defaults are: initialization occupancy 0.40–0.80, family weights 0.55/0.225/0.225 (coolers/fuel cells/moderators), MGA novelty weight 0.20, SA target acceptance 0.28 with 48 calibration proposals and a 256-proposal controller window, and Tabu with 8 candidates and tenure 7–19. These are tunable search parameters, not NuclearCraft ruleset or algorithm-version identifiers.
 
@@ -78,6 +77,6 @@ The `[heuristics]` defaults are: initialization occupancy 0.40–0.80, family we
 
 ## Benchmark
 
-Run `make benchmark` to execute MLP, SA, MGA, and Tabu Search sequentially with the same settings and seed. The deprecated ALNS implementation is excluded; `make benchmark-alns` remains available as an explicit legacy target. Each run uses `--timeout 600 --oom 1024`, starts from a fresh initialization, and writes its own checkpoint and combined output log under `benchmark-results/`. Set `BENCHMARK_SEED` to select a reproducible seed, for example `make benchmark BENCHMARK_SEED=42` (default `5489`).
+Run `make benchmark` to execute MLP, SA, MGA, and Tabu Search sequentially with the same settings and seed. Each run uses `--timeout 600 --oom 1024`, starts from a fresh initialization, and writes its own checkpoint and combined output log under `benchmark-results/`. Set `BENCHMARK_SEED` to select a reproducible seed, for example `make benchmark BENCHMARK_SEED=42` (default `5489`).
 
 The benchmark target only runs on the machine invoking Make; it is not part of the build and is not run by `make all`.
