@@ -588,7 +588,7 @@ static int term_enter(void) {
     DWORD input_mode = saved_input_mode;
     input_mode &= ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT |
         ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE);
-    input_mode |= ENABLE_EXTENDED_FLAGS;
+    input_mode |= ENABLE_EXTENDED_FLAGS | ENABLE_WINDOW_INPUT;
     const DWORD output_mode = saved_output_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
     if (!SetConsoleMode(terminal_output, output_mode)) return -1;
     if (!SetConsoleMode(terminal_input, input_mode)) {
@@ -655,36 +655,78 @@ bool ui_terminal_ok(void) {
 enum {
     K_NONE = 0, K_UP = 256, K_DOWN, K_SUP, K_SDOWN, K_CUP, K_CDOWN,
     K_LEFT, K_RIGHT, K_SLEFT, K_SRIGHT, K_HOME, K_END,
-    K_PGUP, K_PGDN, K_DEL, K_SDEL, K_BACKSPACE, K_ENTER, K_TAB, K_STAB, K_ESC, K_CTRL_C, K_CTRL_U, K_F1
+    K_PGUP, K_PGDN, K_DEL, K_SDEL, K_BACKSPACE, K_ENTER, K_TAB, K_STAB, K_ESC, K_CTRL_C, K_CTRL_U, K_F1,
+    K_RESIZE
 };
 
 #ifdef _WIN32
 static int read_key(void) {
-    if (!_kbhit()) return K_NONE;
-    const int c = _getch();
-    if (c == 0 || c == 0xE0) {
-        switch (_getch()) {
-            case 72: return K_UP;
-            case 80: return K_DOWN;
-            case 75: return K_LEFT;
-            case 77: return K_RIGHT;
-            case 71: return K_HOME;
-            case 79: return K_END;
-            case 73: return K_PGUP;
-            case 81: return K_PGDN;
-            case 83: return K_DEL;
-            case 59: return K_F1;
-            default: return K_NONE;
-        }
+    static int repeated_key = K_NONE;
+    static WORD repeats_left = 0;
+
+    if (repeats_left) {
+        --repeats_left;
+        return repeated_key;
     }
-    if (c == '\r' || c == '\n') return K_ENTER;
-    if (c == '\t') return K_TAB;
-    if (c == 0x1B) return K_ESC;
-    if (c == 0x7F || c == 0x08) return K_BACKSPACE;
-    if (c == 0x03) return K_CTRL_C;
-    if (c == 0x15) return K_CTRL_U;
-    if (c >= 0x20 && c < 0x7F) return c;
-    return K_NONE;
+
+    for (;;) {
+        INPUT_RECORD event;
+        DWORD available = 0;
+        DWORD consumed = 0;
+
+        if (!PeekConsoleInputW(terminal_input, &event, 1, &available) || !available)
+            return K_NONE;
+        if (!ReadConsoleInputW(terminal_input, &event, 1, &consumed) || !consumed)
+            return K_NONE;
+
+        if (event.EventType == WINDOW_BUFFER_SIZE_EVENT)
+            return K_RESIZE;
+        if (event.EventType != KEY_EVENT)
+            continue;
+
+        const KEY_EVENT_RECORD *key = &event.Event.KeyEvent;
+        if (!key->bKeyDown)
+            continue;
+
+        const DWORD modifiers = key->dwControlKeyState;
+        const bool shift = (modifiers & SHIFT_PRESSED) != 0;
+        const bool ctrl = (modifiers & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
+        int mapped = K_NONE;
+
+        switch (key->wVirtualKeyCode) {
+            case VK_UP:      mapped = ctrl ? K_CUP : shift ? K_SUP : K_UP; break;
+            case VK_DOWN:    mapped = ctrl ? K_CDOWN : shift ? K_SDOWN : K_DOWN; break;
+            case VK_LEFT:    mapped = shift ? K_SLEFT : K_LEFT; break;
+            case VK_RIGHT:   mapped = shift ? K_SRIGHT : K_RIGHT; break;
+            case VK_HOME:    mapped = K_HOME; break;
+            case VK_END:     mapped = K_END; break;
+            case VK_PRIOR:   mapped = K_PGUP; break;
+            case VK_NEXT:    mapped = K_PGDN; break;
+            case VK_DELETE:  mapped = shift ? K_SDEL : K_DEL; break;
+            case VK_BACK:    mapped = K_BACKSPACE; break;
+            case VK_RETURN:  mapped = K_ENTER; break;
+            case VK_TAB:     mapped = shift ? K_STAB : K_TAB; break;
+            case VK_ESCAPE:  mapped = K_ESC; break;
+            case VK_F1:      mapped = K_F1; break;
+            case 'C':        if (ctrl) mapped = K_CTRL_C; break;
+            case 'U':        if (ctrl) mapped = K_CTRL_U; break;
+            default:         break;
+        }
+
+        if (mapped == K_NONE) {
+            const WCHAR ch = key->uChar.UnicodeChar;
+            if (ch == 0x03) mapped = K_CTRL_C;
+            else if (ch == 0x15) mapped = K_CTRL_U;
+            else if (ch >= 0x20 && ch < 0x7F) mapped = (int)ch;
+        }
+
+        if (mapped == K_NONE)
+            continue;
+
+        repeated_key = mapped;
+        repeats_left = key->wRepeatCount > 0 ? (WORD)(key->wRepeatCount - 1) : 0;
+        return mapped;
+    }
 }
 #else
 static int read_byte(int timeout_ms) {
@@ -1959,6 +2001,8 @@ static void handle_edit_key(Ui *u, int k) {
 }
 
 static void handle_key(Ui *u, int k) {
+    if (k == K_RESIZE)
+        return;
     if (k == K_SDEL) {
         reset_all_options(u);
         return;
@@ -2034,7 +2078,7 @@ static void ui_loop(Ui *u) {
         }
         if (u->state != RUN_RUNNING) {
 #ifdef _WIN32
-            Sleep(40U);
+            (void)WaitForSingleObject(terminal_input, 40U);
 #else
             struct pollfd p = {.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
             (void)poll(&p, 1, 40);
