@@ -173,6 +173,12 @@ static bool parse_cooling_preset(const char *value, const char **out) {
 
 static int parse_cli(int argc, char **argv, CliOptions *options) {
     memset(options, 0, sizeof(*options));
+
+    if (argc == 1) {
+        options->ui = true;
+        (void)fprintf(stderr, "no options passed, defaulting to --ui\n");
+    }
+
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) {
@@ -289,7 +295,7 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
             return -1;
         }
     } else if ((options->ini_path != nullptr) == (options->continue_path != nullptr)) {
-        (void)fputs("error: specify exactly one of --ini PATH or --continue PATH\n", stderr);
+        (void)fputs("error: specify exactly one of --ui or --ini PATH or --continue PATH\n", stderr);
         return -1;
     }
     if (options->seed_set && options->continue_path) {
