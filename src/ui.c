@@ -308,7 +308,8 @@ bool ui_terminal_ok(void) {
 }
 
 enum {
-    K_NONE = 0, K_UP = 256, K_DOWN, K_LEFT, K_RIGHT, K_SLEFT, K_SRIGHT, K_HOME, K_END,
+    K_NONE = 0, K_UP = 256, K_DOWN, K_SUP, K_SDOWN, K_CUP, K_CDOWN,
+    K_LEFT, K_RIGHT, K_SLEFT, K_SRIGHT, K_HOME, K_END,
     K_PGUP, K_PGDN, K_DEL, K_BACKSPACE, K_ENTER, K_TAB, K_STAB, K_ESC, K_CTRL_C, K_CTRL_U, K_F1
 };
 
@@ -343,8 +344,15 @@ static int read_key(void) {
                     if (have && np < 4) params[np++] = cur;
                     const bool mod = np >= 2 && params[1] > 1;
                     switch (ch) {
-                        case 'A': return K_UP;
-                        case 'B': return K_DOWN;
+                        case 'A':
+                        case 'B': {
+                            const int modifier = np >= 2 ? params[1] : 1;
+                            const int bits = modifier > 0 ? modifier - 1 : 0;
+                            const bool control = (bits & 4) != 0;
+                            const bool shift = (bits & 1) != 0;
+                            if (ch == 'A') return control ? K_CUP : shift ? K_SUP : K_UP;
+                            return control ? K_CDOWN : shift ? K_SDOWN : K_DOWN;
+                        }
                         case 'C': return mod ? K_SRIGHT : K_RIGHT;
                         case 'D': return mod ? K_SLEFT : K_LEFT;
                         case 'H': return K_HOME;
@@ -1393,8 +1401,9 @@ static void draw_help(Ui *u, int rows, int cols) {
     Screen *s = &u->scr;
     static const char *const lines[] = {
         "Navigation",
-        "  Up / Down        select an option          Home / End   first / last",
-        "  Left / Right     change the value          Shift+arrow  change by x10",
+        "  Up / Down        select an option          Shift+Up/Down  skip 5 options",
+        "  Ctrl+Up/Down     previous / next category  Home / End  first / last",
+        "  Left / Right     change the value          Shift+Left/Right  change by x10",
         "  Enter            toggle, press, or type an exact value (Esc cancels)",
         "  Backspace        reset the option to its starting value",
         "  Tab / Shift+Tab  next / previous section   Left/Right on a header folds it",
@@ -1414,7 +1423,7 @@ static void draw_help(Ui *u, int rows, int cols) {
     scr_fill(s, x, y, w, h < rows ? h : rows, ST_NORMAL);
     scr_box(s, x, y, w, h < rows ? h : rows, "Help (any key closes)", ST_BOLD);
     scr_clip(s, x + 1, y + 1, w - 2, h - 2);
-    for (int i = 0; i < nl; ++i) scr_text(s, x + 2, y + 1 + i, lines[i], (i == 0 || i == 6 || i == 9 || i == 12) ? ST_HEAD : ST_NORMAL);
+    for (int i = 0; i < nl; ++i) scr_text(s, x + 2, y + 1 + i, lines[i], (i == 0 || i == 7 || i == 10 || i == 13) ? ST_HEAD : ST_NORMAL);
     const int colw = (w - 4) / 3;
     for (int t = 0; t <= TILE_AIR; ++t) {
         const int cx = x + 2 + (t % 3) * colw, cy = y + 1 + nl + t / 3;
@@ -1470,7 +1479,7 @@ static void draw_all(Ui *u) {
     } else if (sel->hint) {
         scr_text(s, 1, rows - 3, sel->hint, ST_DIM);
     }
-    scr_text(s, 1, rows - 2, "Up/Dn select  Left/Right change (Shift x10)  Enter edit  Bksp reset  Tab section", ST_DIM);
+    scr_text(s, 1, rows - 2, "Up/Dn select  Shift+Up/Dn skip 5  Ctrl+Up/Dn category  Left/Right change", ST_DIM);
     scr_text(s, 1, rows - 1, "r run/pause  s stop  c cont  j json  PgUp/Dn layers  v view  ? help  q quit", ST_DIM);
     if (u->help) draw_help(u, rows, cols);
     scr_flush(s);
@@ -1484,8 +1493,13 @@ static void move_sel(Ui *u, int delta) {
     build_vis(u);
     size_t pos = 0;
     for (size_t i = 0; i < u->vis_n; ++i) if (u->vis[i] == u->sel) pos = i;
-    if (delta < 0) pos = pos > 0 ? pos - 1 : 0;
-    else pos = pos + 1 < u->vis_n ? pos + 1 : pos;
+    if (delta < 0) {
+        const size_t step = (size_t)(-delta);
+        pos = pos > step ? pos - step : 0;
+    } else {
+        const size_t step = (size_t)delta;
+        pos = pos + step < u->vis_n ? pos + step : u->vis_n - 1;
+    }
     u->sel = u->vis[pos];
 }
 
@@ -1503,6 +1517,28 @@ static void jump_section(Ui *u, int dir) {
             if (u->rows[i].kind == R_SECTION) { u->sel = i; return; }
         for (size_t i = u->row_n; i-- > 0;)
             if (u->rows[i].kind == R_SECTION) { u->sel = i; return; }
+    }
+}
+
+static void jump_category(Ui *u, int dir) {
+    size_t current = 0;
+    for (size_t i = 0; i <= u->sel; ++i)
+        if (u->rows[i].kind == R_SECTION) current = i;
+
+    if (dir > 0) {
+        for (size_t i = current + 1; i < u->row_n; ++i) {
+            if (u->rows[i].kind == R_SECTION) {
+                u->sel = i;
+                return;
+            }
+        }
+    } else {
+        for (size_t i = current; i-- > 0;) {
+            if (u->rows[i].kind == R_SECTION) {
+                u->sel = i;
+                return;
+            }
+        }
     }
 }
 
@@ -1559,6 +1595,10 @@ static void handle_key(Ui *u, int k) {
     switch (k) {
         case K_UP: move_sel(u, -1); break;
         case K_DOWN: move_sel(u, 1); break;
+        case K_SUP: move_sel(u, -5); break;
+        case K_SDOWN: move_sel(u, 5); break;
+        case K_CUP: jump_category(u, -1); break;
+        case K_CDOWN: jump_category(u, 1); break;
         case K_HOME: u->sel = 0; break;
         case K_END: build_vis(u); u->sel = u->vis[u->vis_n - 1]; break;
         case K_TAB: jump_section(u, 1); break;
