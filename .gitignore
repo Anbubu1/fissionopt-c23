@@ -8,6 +8,7 @@
 /temp/
 compile_commands.json
 reactor.json
+*.tar
 *.tar.xz
 *.tar.gz
 *.patch
