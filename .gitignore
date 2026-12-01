@@ -1,10 +1,13 @@
+/.cache/
 /build/
 /fissionopt
 /fissionopt.state
 /fissionopt.state.tmp.*
 /benchmark-results/
 /old-binaries/
+/temp/
 compile_commands.json
+reactor.json
 *.tar.xz
 *.tar.gz
 *.patch
