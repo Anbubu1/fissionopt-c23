@@ -537,13 +537,26 @@ static int run_ui(const CliOptions *cli) {
     Settings settings;
     Opt opt;
     char error[512];
+    settings_defaults(&settings);
+    settings.size_x = settings.size_y = settings.size_z = 7;
+    settings.fuel_base_power = 60.0;
+    settings.fuel_base_heat = 18.0;
+    (void)settings_set_cooling_preset(&settings, "default", error, sizeof(error));
     UiRunOptions options = {
-        .heuristic = cli->heuristic_set ? cli->heuristic : HEURISTIC_SA,
-        .seed = cli->seed_set ? cli->seed : DEFAULT_SEED,
-        .use_gpu = cli->gpu_set,
-        .timeout_seconds = cli->timeout_set ? cli->timeout_seconds : 0.0,
-        .oom_mib = cli->oom_set ? cli->oom_mib : 0.0,
+        .heuristic = HEURISTIC_SA,
+        .seed = DEFAULT_SEED,
+        .use_gpu = false,
+        .timeout_seconds = 0.0,
+        .oom_mib = 0.0,
     };
+    if (ui_preferences_load(&settings, &options, error, sizeof(error)))
+        (void)fprintf(stderr, "warning: saved UI preferences were ignored (%s)\n", error);
+    if (cli->heuristic_set) options.heuristic = cli->heuristic;
+    if (cli->seed_set) options.seed = cli->seed;
+    if (cli->gpu_set) options.use_gpu = true;
+    if (cli->timeout_set) options.timeout_seconds = cli->timeout_seconds;
+    if (cli->oom_set) options.oom_mib = cli->oom_mib;
+
     bool loaded = false;
     if (cli->continue_path) {
         if (checkpoint_load(cli->continue_path, &opt, &settings, error, sizeof(error))) {
@@ -556,7 +569,7 @@ static int run_ui(const CliOptions *cli) {
             opt_destroy(&opt);
             return 2;
         }
-        if (cli->gpu_set && evaluator_gpu_init(&opt.evaluator, error, sizeof(error)))
+        if (options.use_gpu && evaluator_gpu_init(&opt.evaluator, error, sizeof(error)))
             (void)fprintf(stderr, "warning: --gpu unavailable (%s); using CPU evaluator\n", error);
         loaded = true;
     } else {
@@ -565,12 +578,6 @@ static int run_ui(const CliOptions *cli) {
                 (void)fprintf(stderr, "error: %s\n", error);
                 return 2;
             }
-        } else {
-            settings_defaults(&settings);
-            settings.size_x = settings.size_y = settings.size_z = 7;
-            settings.fuel_base_power = 60.0;
-            settings.fuel_base_heat = 18.0;
-            (void)settings_set_cooling_preset(&settings, "default", error, sizeof(error));
         }
         if (settings_set_cooling_preset(&settings, cli->cooling_preset, error, sizeof(error))) {
             (void)fprintf(stderr, "error: %s\n", error);

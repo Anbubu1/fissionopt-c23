@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
@@ -18,6 +19,260 @@ static_assert(sizeof(Heuristic) == sizeof(int), "Heuristic must be int-sized");
 #define HIST_CAP 512
 #define MAX_ROWS 160
 #define MSG_SECONDS 4.0
+#define UI_PREF_PATH_SIZE 4096
+
+typedef int (*UiPreferenceWriter)(FILE *stream, const void *data);
+
+static int ensure_directory(const char *path) {
+    if (!path || !path[0]) return -1;
+    char *copy = strdup(path);
+    if (!copy) return -1;
+    for (char *p = copy + (copy[0] == '/' ? 1 : 0);; ++p) {
+        if (*p != '/' && *p != '\0') continue;
+        const char saved = *p;
+        *p = '\0';
+        if (copy[0]) {
+            struct stat st;
+            if (mkdir(copy, 0700) && errno != EEXIST) {
+                free(copy);
+                return -1;
+            }
+            if (stat(copy, &st) || !S_ISDIR(st.st_mode)) {
+                free(copy);
+                return -1;
+            }
+        }
+        *p = saved;
+        if (!saved) break;
+    }
+    free(copy);
+    return 0;
+}
+
+static int ui_preference_paths(char *settings_path, size_t settings_size,
+        char *options_path, size_t options_size, bool create_directory) {
+    char fallback[UI_PREF_PATH_SIZE];
+    const char *base = getenv("XDG_CONFIG_HOME");
+    if (!base || !base[0]) {
+        const char *home = getenv("HOME");
+        if (!home || !home[0]) return -1;
+        const int n = snprintf(fallback, sizeof(fallback), "%s/.config", home);
+        if (n < 0 || (size_t)n >= sizeof(fallback)) return -1;
+        base = fallback;
+    }
+    if (create_directory && ensure_directory(base)) return -1;
+
+    char directory[UI_PREF_PATH_SIZE];
+    const int n = snprintf(directory, sizeof(directory), "%s/fissionopt", base);
+    if (n < 0 || (size_t)n >= sizeof(directory)) return -1;
+    if (create_directory && ensure_directory(directory)) return -1;
+
+    const int settings_n = snprintf(settings_path, settings_size, "%s/ui.ini", directory);
+    const int options_n = snprintf(options_path, options_size, "%s/ui.options", directory);
+    if (settings_n < 0 || (size_t)settings_n >= settings_size ||
+        options_n < 0 || (size_t)options_n >= options_size) return -1;
+    return 0;
+}
+
+static int write_settings_preferences(FILE *stream, const void *data) {
+    const Settings *s = data;
+    static const char *const goals[] = {"power", "breeder", "efficiency"};
+    if (fprintf(stream,
+            "; FissionOpt interactive UI preferences. Edited by --ui.\n\n"
+            "[core]\n"
+            "size_x = %d\nsize_y = %d\nsize_z = %d\n"
+            "fuel_base_power = %.17g\nfuel_base_heat = %.17g\n"
+            "ensure_active_cooler_accessible = %s\nensure_heat_neutral = %s\n"
+            "goal = %s\nsym_x = %s\nsym_y = %s\nsym_z = %s\n\n"
+            "[neural_net]\nuse_neural_net = %s\n\n",
+            s->size_x, s->size_y, s->size_z, s->fuel_base_power, s->fuel_base_heat,
+            s->ensure_active_cooler_accessible ? "true" : "false",
+            s->ensure_heat_neutral ? "true" : "false",
+            s->goal >= 0 && s->goal < (int)(sizeof(goals) / sizeof(goals[0])) ? goals[s->goal] : goals[0],
+            s->sym_x ? "true" : "false", s->sym_y ? "true" : "false",
+            s->sym_z ? "true" : "false", s->use_neural_net ? "true" : "false") < 0) return -1;
+
+    if (fprintf(stream,
+            "[heuristics]\n"
+            "init_min_occupancy = %.17g\ninit_max_occupancy = %.17g\n"
+            "init_cooler_weight = %.17g\ninit_cell_weight = %.17g\n"
+            "init_moderator_weight = %.17g\nmga_novelty_weight = %.17g\n"
+            "sa_target_acceptance = %.17g\nsa_calibration_samples = %d\n"
+            "sa_acceptance_window = %d\ntabu_candidates = %d\n"
+            "tabu_min_tenure = %d\ntabu_max_tenure = %d\n\n[limits]\n",
+            s->init_min_occupancy, s->init_max_occupancy, s->init_cooler_weight,
+            s->init_cell_weight, s->init_moderator_weight, s->mga_novelty_weight,
+            s->sa_target_acceptance, s->sa_calibration_samples, s->sa_acceptance_window,
+            s->tabu_candidates, s->tabu_min_tenure, s->tabu_max_tenure) < 0) return -1;
+
+    for (int tile = 0; tile < TILE_COUNT; ++tile)
+        if (fprintf(stream, "%s = %d\n", tile_name(tile), s->limit[tile]) < 0) return -1;
+    if (fputs("\n[cooling]\n", stream) == EOF) return -1;
+    for (int tile = 0; tile < TILE_CELL; ++tile)
+        if (fprintf(stream, "%s = %.17g\n", tile_name(tile), s->cooling_rates[tile]) < 0) return -1;
+    return ferror(stream) ? -1 : 0;
+}
+
+static int write_run_preferences(FILE *stream, const void *data) {
+    const UiRunOptions *options = data;
+    if (fprintf(stream,
+            "heuristic = %s\nseed = %" PRIu64 "\nuse_gpu = %s\n"
+            "timeout_seconds = %.17g\noom_mib = %.17g\n",
+            heuristic_name(options->heuristic), options->seed,
+            options->use_gpu ? "true" : "false", options->timeout_seconds,
+            options->oom_mib) < 0) return -1;
+    return ferror(stream) ? -1 : 0;
+}
+
+static int write_preference_file(const char *path, UiPreferenceWriter writer, const void *data) {
+    char temporary[UI_PREF_PATH_SIZE];
+    const int n = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", path);
+    if (n < 0 || (size_t)n >= sizeof(temporary)) return -1;
+    const int fd = mkstemp(temporary);
+    if (fd < 0) return -1;
+    FILE *stream = fdopen(fd, "w");
+    if (!stream) {
+        (void)close(fd);
+        (void)unlink(temporary);
+        return -1;
+    }
+
+    int failed = writer(stream, data);
+    if (!failed && fflush(stream) == EOF) failed = -1;
+    if (!failed && fsync(fileno(stream))) failed = -1;
+    if (fclose(stream) == EOF) failed = -1;
+    if (!failed && rename(temporary, path)) failed = -1;
+    if (failed) (void)unlink(temporary);
+    return failed;
+}
+
+static bool parse_preference_bool(const char *value, bool *out) {
+    if (!strcasecmp(value, "true") || !strcasecmp(value, "yes") || !strcmp(value, "1") || !strcasecmp(value, "on")) {
+        *out = true;
+        return true;
+    }
+    if (!strcasecmp(value, "false") || !strcasecmp(value, "no") || !strcmp(value, "0") || !strcasecmp(value, "off")) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+static char *trim_preference(char *text) {
+    while (*text == ' ' || *text == '\t' || *text == '\r' || *text == '\n') ++text;
+    char *end = text + strlen(text);
+    while (end > text && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) --end;
+    *end = '\0';
+    return text;
+}
+
+static bool parse_preference_heuristic(const char *value, Heuristic *out) {
+    if (!strcasecmp(value, "mlp")) *out = HEURISTIC_MLP;
+    else if (!strcasecmp(value, "sa")) *out = HEURISTIC_SA;
+    else if (!strcasecmp(value, "mga")) *out = HEURISTIC_MGA;
+    else if (!strcasecmp(value, "tabu")) *out = HEURISTIC_TABU;
+    else return false;
+    return true;
+}
+
+static int load_run_preferences(const char *path, UiRunOptions *options) {
+    FILE *stream = fopen(path, "r");
+    if (!stream) return errno == ENOENT ? 0 : -1;
+    UiRunOptions loaded = *options;
+    char line[256];
+    int failed = 0;
+    while (fgets(line, sizeof(line), stream)) {
+        char *entry = trim_preference(line);
+        if (!entry[0] || entry[0] == ';' || entry[0] == '#') continue;
+        char *equals = strchr(entry, '=');
+        if (!equals) { failed = 1; break; }
+        *equals++ = '\0';
+        char *key = trim_preference(entry);
+        char *value = trim_preference(equals);
+        if (!strcmp(key, "heuristic")) {
+            if (!parse_preference_heuristic(value, &loaded.heuristic)) { failed = 1; break; }
+        } else if (!strcmp(key, "seed")) {
+            if (!value[0] || value[0] == '-') { failed = 1; break; }
+            errno = 0;
+            char *end = nullptr;
+            const unsigned long long parsed = strtoull(value, &end, 10);
+            if (errno == ERANGE || end == value || *end) { failed = 1; break; }
+            loaded.seed = (uint64_t)parsed;
+        } else if (!strcmp(key, "use_gpu")) {
+            if (!parse_preference_bool(value, &loaded.use_gpu)) { failed = 1; break; }
+        } else if (!strcmp(key, "timeout_seconds") || !strcmp(key, "oom_mib")) {
+            errno = 0;
+            char *end = nullptr;
+            const double parsed = strtod(value, &end);
+            if (errno || end == value || *end || !isfinite(parsed) || parsed < 0.0) { failed = 1; break; }
+            if (!strcmp(key, "timeout_seconds")) loaded.timeout_seconds = parsed;
+            else loaded.oom_mib = parsed;
+        }
+    }
+    if (ferror(stream)) failed = 1;
+    if (fclose(stream) == EOF) failed = 1;
+    if (!failed) *options = loaded;
+    return failed ? -1 : 0;
+}
+
+int ui_preferences_load(Settings *settings, UiRunOptions *options, char *error, size_t error_size) {
+    if (!settings || !options) return -1;
+    if (error && error_size) error[0] = '\0';
+    char settings_path[UI_PREF_PATH_SIZE], options_path[UI_PREF_PATH_SIZE];
+    if (ui_preference_paths(settings_path, sizeof(settings_path), options_path, sizeof(options_path), false))
+        return 0;
+
+    Settings loaded_settings = *settings;
+    UiRunOptions loaded_options = *options;
+    FILE *probe = fopen(settings_path, "r");
+    if (probe) {
+        (void)fclose(probe);
+        char detail[256];
+        if (load_ini_file(settings_path, &loaded_settings, detail, sizeof(detail))) {
+            if (error && error_size) (void)snprintf(error, error_size, "%s", detail);
+            return -1;
+        }
+    } else if (errno != ENOENT) {
+        if (error && error_size) (void)snprintf(error, error_size, "cannot read '%s': %s", settings_path, strerror(errno));
+        return -1;
+    }
+
+    if (load_run_preferences(options_path, &loaded_options)) {
+        if (error && error_size) (void)snprintf(error, error_size, "cannot read saved run options from '%s'", options_path);
+        return -1;
+    }
+    *settings = loaded_settings;
+    *options = loaded_options;
+    return 0;
+}
+
+static int ui_preferences_save(const Settings *settings, const UiRunOptions *options) {
+    char settings_path[UI_PREF_PATH_SIZE], options_path[UI_PREF_PATH_SIZE];
+    if (ui_preference_paths(settings_path, sizeof(settings_path), options_path, sizeof(options_path), true))
+        return -1;
+    if (write_preference_file(settings_path, write_settings_preferences, settings)) return -1;
+    if (write_preference_file(options_path, write_run_preferences, options)) return -1;
+    return 0;
+}
+
+static void ui_settings_defaults(Settings *settings) {
+    char error[128];
+    settings_defaults(settings);
+    settings->size_x = settings->size_y = settings->size_z = 7;
+    settings->fuel_base_power = 60.0;
+    settings->fuel_base_heat = 18.0;
+    (void)settings_set_cooling_preset(settings, "default", error, sizeof(error));
+}
+
+static UiRunOptions ui_run_defaults(void) {
+    return (UiRunOptions){
+        .heuristic = HEURISTIC_SA,
+        .seed = UINT64_C(5489),
+        .use_gpu = false,
+        .timeout_seconds = 0.0,
+        .oom_mib = 0.0,
+    };
+}
 
 /* ------------------------------------------------------------------------- */
 /* Screen buffer: a cell grid flushed with row-level diffing.                */
@@ -310,7 +565,7 @@ bool ui_terminal_ok(void) {
 enum {
     K_NONE = 0, K_UP = 256, K_DOWN, K_SUP, K_SDOWN, K_CUP, K_CDOWN,
     K_LEFT, K_RIGHT, K_SLEFT, K_SRIGHT, K_HOME, K_END,
-    K_PGUP, K_PGDN, K_DEL, K_BACKSPACE, K_ENTER, K_TAB, K_STAB, K_ESC, K_CTRL_C, K_CTRL_U, K_F1
+    K_PGUP, K_PGDN, K_DEL, K_SDEL, K_BACKSPACE, K_ENTER, K_TAB, K_STAB, K_ESC, K_CTRL_C, K_CTRL_U, K_F1
 };
 
 static int read_byte(int timeout_ms) {
@@ -362,7 +617,7 @@ static int read_key(void) {
                             switch (params[0]) {
                                 case 1: case 7: return K_HOME;
                                 case 4: case 8: return K_END;
-                                case 3: return K_DEL;
+                                case 3: return np >= 2 && params[1] == 2 ? K_SDEL : K_DEL;
                                 case 5: return K_PGUP;
                                 case 6: return K_PGDN;
                                 default: return K_NONE;
@@ -476,7 +731,9 @@ typedef struct {
 typedef struct {
     Screen scr;
     Settings edit, edit_default;
+    Settings all_default;
     UiRunOptions run, run_default;
+    UiRunOptions all_run_default;
     Settings *run_settings;
     Opt *opt;
     bool opt_alive;
@@ -859,6 +1116,24 @@ static void row_reset(Ui *u, const Row *r) {
         memcpy(row_ptr(u, r), src, size);
     }
     u->dirty = true;
+}
+
+static void reset_all_options(Ui *u) {
+    if (run_active(u)) {
+        set_msg(u, true, "Stop the active run before resetting all options.");
+        return;
+    }
+    u->edit = u->all_default;
+    u->edit_default = u->all_default;
+    u->run = u->all_run_default;
+    u->run_default = u->all_run_default;
+    u->editing = false;
+    u->elen = 0;
+    u->ebuf[0] = '\0';
+    if (ui_preferences_save(&u->edit, &u->run))
+        set_msg(u, true, "Options reset, but saved preferences could not be written.");
+    else
+        set_msg(u, false, "All UI options reset to defaults.");
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1408,6 +1683,7 @@ static void draw_help(Ui *u, int rows, int cols) {
         "  Left / Right     change the value          Shift+Left/Right  change by x10",
         "  Enter            toggle, press, or type an exact value (Esc cancels)",
         "  Backspace        reset the option to its starting value",
+        "  Shift+Delete     reset every option to its application default",
         "  Tab / Shift+Tab  next / previous section   Left/Right on a header folds it",
         "Run control",
         "  r run / pause / resume     p pause     s stop (writes the checkpoint)",
@@ -1585,6 +1861,10 @@ static void handle_edit_key(Ui *u, int k) {
 }
 
 static void handle_key(Ui *u, int k) {
+    if (k == K_SDEL) {
+        reset_all_options(u);
+        return;
+    }
     if (u->help) {
         u->help = false;
         return;
@@ -1677,8 +1957,10 @@ int ui_run(Settings *run_settings, Opt *opt, bool opt_loaded, UiRunOptions *opti
     u->env = env;
     u->edit = *run_settings;
     u->edit_default = u->edit;
+    ui_settings_defaults(&u->all_default);
     u->run = *options;
     u->run_default = u->run;
+    u->all_run_default = ui_run_defaults();
     u->expanded[S_CONTROL] = u->expanded[S_CORE] = u->expanded[S_SEARCH] = true;
     u->hist_dt = 0.25;
     u->last_loss = NAN;
@@ -1705,6 +1987,8 @@ int ui_run(Settings *run_settings, Opt *opt, bool opt_loaded, UiRunOptions *opti
     }
     ui_loop(u);
     term_leave();
+    if (ui_preferences_save(&u->edit, &u->run))
+        (void)fprintf(stderr, "warning: could not save interactive UI preferences\n");
     result->have_run = u->opt_alive;
     result->checkpoint_saved = u->opt_alive && u->ck_saved && u->state == RUN_DONE;
     result->stop_reason = u->done_reason ? u->done_reason : "UI quit";

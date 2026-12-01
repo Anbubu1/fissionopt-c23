@@ -37,6 +37,9 @@ double current_rss_mib(void);
 /* True when stdin and stdout are terminals that can host the UI. */
 bool ui_terminal_ok(void);
 
+/* Load and save the persistent defaults shared by all --ui invocations. */
+int ui_preferences_load(Settings *settings, UiRunOptions *options, char *error, size_t error_size);
+
 /*
  * Runs the interactive UI. `run_settings` is storage that outlives `opt`; the UI edits a
  * private copy and publishes it there when a run starts. When `opt_loaded` is true, `opt`
