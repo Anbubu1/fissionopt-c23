@@ -84,8 +84,22 @@ static inline int fission_isatty(int fd) {
 }
 
 static inline int fission_write(int fd, const void *data, size_t size) {
-    if (size > (size_t)INT_MAX) size = (size_t)INT_MAX;
-    return _write(fd, data, (unsigned int)size);
+    const HANDLE handle = (HANDLE)_get_osfhandle(fd);
+    if (handle == INVALID_HANDLE_VALUE) {
+        errno = EBADF;
+        return -1;
+    }
+    if (size > 32768U) {
+        const unsigned char *bytes = (const unsigned char *)data;
+        size = 32768U;
+        while (size > 1U && (bytes[size] & 0xC0U) == 0x80U) --size;
+    }
+    DWORD written = 0;
+    if (!WriteFile(handle, data, (DWORD)size, &written, nullptr)) {
+        errno = EIO;
+        return -1;
+    }
+    return (int)written;
 }
 
 #define fission_library_open(name) LoadLibraryA(name)
