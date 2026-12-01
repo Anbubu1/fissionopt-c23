@@ -1,4 +1,5 @@
 #include "fission.h"
+#include "platform.h"
 #include "ui.h"
 
 #include <errno.h>
@@ -8,10 +9,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
-#include <time.h>
-#include <unistd.h>
-#include <sys/resource.h>
 
 #define DEFAULT_STATE_PATH "fissionopt.state"
 #define DEFAULT_SEED UINT64_C(5489)
@@ -318,26 +315,11 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
 }
 
 double monotonic_seconds(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0.0;
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+    return (double)fission_monotonic_ns() / 1e9;
 }
 
 double current_rss_mib(void) {
-    FILE *f = fopen("/proc/self/statm", "r");
-    if (f) {
-        unsigned long total_pages = 0UL, resident_pages = 0UL;
-        const int got = fscanf(f, "%lu %lu", &total_pages, &resident_pages);
-        (void)fclose(f);
-        (void)total_pages;
-        if (got == 2) {
-            const long page_size = sysconf(_SC_PAGESIZE);
-            if (page_size > 0) return ((double)resident_pages * (double)page_size) / (1024.0 * 1024.0);
-        }
-    }
-    struct rusage usage;
-    if (!getrusage(RUSAGE_SELF, &usage)) return (double)usage.ru_maxrss / 1024.0;
-    return 0.0;
+    return fission_current_rss_mib();
 }
 
 const char *const preview_codes[TILE_AIR + 1] = {
@@ -408,7 +390,7 @@ static bool stderr_supports_color(void) {
     const char *term = getenv("TERM");
 
 
-    return isatty(STDERR_FILENO) &&
+    return fission_isatty(STDERR_FILENO) &&
            !(no_color && no_color[0] != '\0') &&
            !(term && !strcmp(term, "dumb"));
 }
@@ -472,12 +454,17 @@ static int emit_best_preview(const Opt *opt, const Settings *s) {
 }
 
 static void install_signal_handlers(void) {
+#ifdef _WIN32
+    (void)signal(SIGINT, signal_handler);
+    (void)signal(SIGTERM, signal_handler);
+#else
     struct sigaction action;
     memset(&action, 0, sizeof(action));
     action.sa_handler = signal_handler;
     sigemptyset(&action.sa_mask);
     (void)sigaction(SIGINT, &action, nullptr);
     (void)sigaction(SIGTERM, &action, nullptr);
+#endif
 }
 
 static int finish_run(Opt *opt, const Settings *settings, const char *state_path,

@@ -9,6 +9,28 @@ FissionOpt searches for reactor layouts for the **pre-overhaul NuclearCraft** ru
 
 The neural network is built into FissionOpt (a 3-layer MLP trained with analytic backpropagation and Adam), so no other libraries are required.
 
+### Cross-compiling a Windows executable from Arch Linux
+
+The Makefile has a `windows` target that uses the 64-bit MinGW-w64 cross-compiler. On Arch Linux, install it with:
+
+```sh
+sudo pacman -S --needed make mingw-w64-gcc
+```
+
+`mingw-w64-gcc` pulls in the matching MinGW-w64 binutils, headers, C runtime, and winpthreads packages. Build the executable from the project root:
+
+```sh
+make windows
+```
+
+This writes `fissionopt.exe` in the project root. The native Linux objects in `build/` are separate from the Windows objects in `build-windows/`; you can build both targets without cleaning between them. The default target is x86-64 Windows. To use a differently named cross-compiler, set `WINDOWS_CC`, for example `make windows WINDOWS_CC=x86_64-w64-mingw32-gcc`.
+
+The Windows build includes the CLI and the interactive terminal UI (Windows 10 or newer with a VT-capable console is required for the UI). OpenCL remains optional and is loaded at runtime from `OpenCL.dll`; it is not bundled with the executable. Without an installed OpenCL implementation, `--gpu` falls back to CPU evaluation. `make clean` removes both native and Windows build products.
+
+Checkpoint files contain ABI-dependent binary data; do not assume a checkpoint written by the Linux executable can be resumed by the Windows executable, or vice versa.
+
+To run the generated executable on Windows, copy `fissionopt.exe` and your INI files to the Windows machine and invoke it from a terminal, for example `fissionopt.exe --ini reactor.ini`. Wine can be used for a basic Linux-side smoke test if it is installed, e.g. `wine fissionopt.exe --help`.
+
 ## Usage
 
 ```sh

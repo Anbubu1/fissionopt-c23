@@ -1,4 +1,5 @@
 #include "fission.h"
+#include "platform.h"
 
 #include "ini.h"
 
@@ -6,7 +7,6 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 static const double default_rates[TILE_CELL] = {
     60, 90, 90, 120, 130, 120, 150, 140, 120, 160, 80, 160, 80, 120, 110,

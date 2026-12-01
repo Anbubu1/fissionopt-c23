@@ -1,18 +1,18 @@
 #include "ui.h"
+#include "platform.h"
 
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
-#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
-#include <sys/stat.h>
+#ifndef _WIN32
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <termios.h>
-#include <unistd.h>
+#endif
 
 static_assert(sizeof(Heuristic) == sizeof(int), "Heuristic must be int-sized");
 
@@ -25,6 +25,12 @@ typedef int (*UiPreferenceWriter)(FILE *stream, const void *data);
 
 static int ensure_directory(const char *path) {
     if (!path || !path[0]) return -1;
+#ifdef _WIN32
+    if (fission_mkdir(path) && errno != EEXIST) return -1;
+    const DWORD attributes = GetFileAttributesA(path);
+    return attributes == INVALID_FILE_ATTRIBUTES ||
+        !(attributes & FILE_ATTRIBUTE_DIRECTORY) ? -1 : 0;
+#else
     char *copy = strdup(path);
     if (!copy) return -1;
     for (char *p = copy + (copy[0] == '/' ? 1 : 0);; ++p) {
@@ -33,7 +39,7 @@ static int ensure_directory(const char *path) {
         *p = '\0';
         if (copy[0]) {
             struct stat st;
-            if (mkdir(copy, 0700) && errno != EEXIST) {
+            if (fission_mkdir(copy) && errno != EEXIST) {
                 free(copy);
                 return -1;
             }
@@ -47,11 +53,22 @@ static int ensure_directory(const char *path) {
     }
     free(copy);
     return 0;
+#endif
 }
 
 static int ui_preference_paths(char *settings_path, size_t settings_size,
         char *options_path, size_t options_size, bool create_directory) {
     char fallback[UI_PREF_PATH_SIZE];
+#ifdef _WIN32
+    const char *base = getenv("APPDATA");
+    if (!base || !base[0]) {
+        const char *home = getenv("USERPROFILE");
+        if (!home || !home[0]) return -1;
+        const int n = snprintf(fallback, sizeof(fallback), "%s/AppData/Roaming", home);
+        if (n < 0 || (size_t)n >= sizeof(fallback)) return -1;
+        base = fallback;
+    }
+#else
     const char *base = getenv("XDG_CONFIG_HOME");
     if (!base || !base[0]) {
         const char *home = getenv("HOME");
@@ -60,12 +77,17 @@ static int ui_preference_paths(char *settings_path, size_t settings_size,
         if (n < 0 || (size_t)n >= sizeof(fallback)) return -1;
         base = fallback;
     }
-    if (create_directory && ensure_directory(base)) return -1;
+#endif
 
     char directory[UI_PREF_PATH_SIZE];
     const int n = snprintf(directory, sizeof(directory), "%s/fissionopt", base);
     if (n < 0 || (size_t)n >= sizeof(directory)) return -1;
+#ifdef _WIN32
     if (create_directory && ensure_directory(directory)) return -1;
+#else
+    if (create_directory && ensure_directory(base)) return -1;
+    if (create_directory && ensure_directory(directory)) return -1;
+#endif
 
     const int settings_n = snprintf(settings_path, settings_size, "%s/ui.ini", directory);
     const int options_n = snprintf(options_path, options_size, "%s/ui.options", directory);
@@ -126,6 +148,12 @@ static int write_run_preferences(FILE *stream, const void *data) {
 
 static int write_preference_file(const char *path, UiPreferenceWriter writer, const void *data) {
     char temporary[UI_PREF_PATH_SIZE];
+#ifdef _WIN32
+    const int n = snprintf(temporary, sizeof(temporary), "%s.tmp.%ld", path, fission_process_id());
+    if (n < 0 || (size_t)n >= sizeof(temporary)) return -1;
+    FILE *stream = fopen(temporary, "w");
+    if (!stream) return -1;
+#else
     const int n = snprintf(temporary, sizeof(temporary), "%s.tmp.XXXXXX", path);
     if (n < 0 || (size_t)n >= sizeof(temporary)) return -1;
     const int fd = mkstemp(temporary);
@@ -133,16 +161,17 @@ static int write_preference_file(const char *path, UiPreferenceWriter writer, co
     FILE *stream = fdopen(fd, "w");
     if (!stream) {
         (void)close(fd);
-        (void)unlink(temporary);
+        (void)fission_unlink(temporary);
         return -1;
     }
+#endif
 
     int failed = writer(stream, data);
     if (!failed && fflush(stream) == EOF) failed = -1;
-    if (!failed && fsync(fileno(stream))) failed = -1;
+    if (!failed && fission_fsync(stream)) failed = -1;
     if (fclose(stream) == EOF) failed = -1;
-    if (!failed && rename(temporary, path)) failed = -1;
-    if (failed) (void)unlink(temporary);
+    if (!failed && fission_replace_file(temporary, path)) failed = -1;
+    if (failed) (void)fission_unlink(temporary);
     return failed;
 }
 
@@ -273,10 +302,6 @@ static UiRunOptions ui_run_defaults(void) {
         .oom_mib = 0.0,
     };
 }
-
-/* ------------------------------------------------------------------------- */
-/* Screen buffer: a cell grid flushed with row-level diffing.                */
-/* ------------------------------------------------------------------------- */
 
 enum { ATTR_BOLD = 1, ATTR_DIM = 2, ATTR_UL = 4, ATTR_REV = 8 };
 
@@ -476,11 +501,12 @@ static void out_style(Screen *s, const Cell *c) {
 
 static void write_all(const char *data, size_t n) {
     while (n) {
-        const ssize_t w = write(STDOUT_FILENO, data, n);
+        const int w = fission_write(STDOUT_FILENO, data, n);
         if (w < 0) {
             if (errno == EINTR) continue;
             return;
         }
+        if (w == 0) return;
         data += w;
         n -= (size_t)w;
     }
@@ -513,11 +539,15 @@ static void scr_flush(Screen *s) {
     s->prev_valid = true;
 }
 
-/* ------------------------------------------------------------------------- */
-/* Terminal and keyboard.                                                    */
-/* ------------------------------------------------------------------------- */
-
+#ifdef _WIN32
+static HANDLE terminal_input = INVALID_HANDLE_VALUE;
+static HANDLE terminal_output = INVALID_HANDLE_VALUE;
+static DWORD saved_input_mode;
+static DWORD saved_output_mode;
+static UINT saved_output_codepage;
+#else
 static struct termios saved_termios;
+#endif
 static bool term_on = false;
 static bool term_atexit = false;
 
@@ -525,11 +555,38 @@ static void term_leave(void) {
     if (!term_on) return;
     static const char restore[] = "\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
     write_all(restore, sizeof(restore) - 1);
+#ifdef _WIN32
+    (void)SetConsoleMode(terminal_input, saved_input_mode);
+    (void)SetConsoleMode(terminal_output, saved_output_mode);
+    (void)SetConsoleOutputCP(saved_output_codepage);
+#else
     (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved_termios);
+#endif
     term_on = false;
 }
 
 static int term_enter(void) {
+#ifdef _WIN32
+    terminal_input = GetStdHandle(STD_INPUT_HANDLE);
+    terminal_output = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (terminal_input == INVALID_HANDLE_VALUE || terminal_output == INVALID_HANDLE_VALUE ||
+        !GetConsoleMode(terminal_input, &saved_input_mode) ||
+        !GetConsoleMode(terminal_output, &saved_output_mode))
+        return -1;
+
+    DWORD input_mode = saved_input_mode;
+    input_mode &= ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT |
+        ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE);
+    input_mode |= ENABLE_EXTENDED_FLAGS;
+    const DWORD output_mode = saved_output_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    if (!SetConsoleMode(terminal_output, output_mode)) return -1;
+    if (!SetConsoleMode(terminal_input, input_mode)) {
+        (void)SetConsoleMode(terminal_output, saved_output_mode);
+        return -1;
+    }
+    saved_output_codepage = GetConsoleOutputCP();
+    (void)SetConsoleOutputCP(CP_UTF8);
+#else
     if (tcgetattr(STDIN_FILENO, &saved_termios)) return -1;
     struct termios raw = saved_termios;
     raw.c_iflag &= ~(tcflag_t)(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
@@ -537,6 +594,7 @@ static int term_enter(void) {
     raw.c_cc[VMIN] = 0;
     raw.c_cc[VTIME] = 0;
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw)) return -1;
+#endif
     term_on = true;
     if (!term_atexit) {
         term_atexit = true;
@@ -548,6 +606,19 @@ static int term_enter(void) {
 }
 
 static void term_size(int *rows, int *cols) {
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    *rows = 24;
+    *cols = 80;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) {
+        const int width = (int)info.srWindow.Right - (int)info.srWindow.Left + 1;
+        const int height = (int)info.srWindow.Bottom - (int)info.srWindow.Top + 1;
+        if (width > 0 && height > 0) {
+            *cols = width;
+            *rows = height;
+        }
+    }
+#else
     struct winsize ws;
     *rows = 24;
     *cols = 80;
@@ -555,11 +626,19 @@ static void term_size(int *rows, int *cols) {
         *rows = ws.ws_row;
         *cols = ws.ws_col;
     }
+#endif
 }
 
 bool ui_terminal_ok(void) {
     const char *term = getenv("TERM");
+#ifdef _WIN32
+    DWORD input_mode, output_mode;
+    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &input_mode) &&
+        GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE), &output_mode) &&
+        !(term && !strcmp(term, "dumb"));
+#else
     return isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && !(term && !strcmp(term, "dumb"));
+#endif
 }
 
 enum {
@@ -568,6 +647,35 @@ enum {
     K_PGUP, K_PGDN, K_DEL, K_SDEL, K_BACKSPACE, K_ENTER, K_TAB, K_STAB, K_ESC, K_CTRL_C, K_CTRL_U, K_F1
 };
 
+#ifdef _WIN32
+static int read_key(void) {
+    if (!_kbhit()) return K_NONE;
+    const int c = _getch();
+    if (c == 0 || c == 0xE0) {
+        switch (_getch()) {
+            case 72: return K_UP;
+            case 80: return K_DOWN;
+            case 75: return K_LEFT;
+            case 77: return K_RIGHT;
+            case 71: return K_HOME;
+            case 79: return K_END;
+            case 73: return K_PGUP;
+            case 81: return K_PGDN;
+            case 83: return K_DEL;
+            case 59: return K_F1;
+            default: return K_NONE;
+        }
+    }
+    if (c == '\r' || c == '\n') return K_ENTER;
+    if (c == '\t') return K_TAB;
+    if (c == 0x1B) return K_ESC;
+    if (c == 0x7F || c == 0x08) return K_BACKSPACE;
+    if (c == 0x03) return K_CTRL_C;
+    if (c == 0x15) return K_CTRL_U;
+    if (c >= 0x20 && c < 0x7F) return c;
+    return K_NONE;
+}
+#else
 static int read_byte(int timeout_ms) {
     struct pollfd p = {.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
     if (poll(&p, 1, timeout_ms) <= 0) return -1;
@@ -649,10 +757,7 @@ static int read_key(void) {
     if (c >= 0x20 && c < 0x7f) return c;
     return K_NONE;
 }
-
-/* ------------------------------------------------------------------------- */
-/* Formatting helpers.                                                       */
-/* ------------------------------------------------------------------------- */
+#endif
 
 static void fmt_group(char *out, size_t n, double v, int decimals) {
     char tmp[64];
@@ -701,10 +806,6 @@ static Style tile_style(int tile) {
     if (tile >= TILE_ACTIVE_BASE && tile < TILE_CELL) st.attr = ATTR_BOLD | ATTR_UL;
     return st;
 }
-
-/* ------------------------------------------------------------------------- */
-/* Row model: every editable option is a row with typed adjust/commit rules. */
-/* ------------------------------------------------------------------------- */
 
 typedef enum { RUN_IDLE, RUN_RUNNING, RUN_PAUSED, RUN_DONE } RunState;
 typedef enum { R_SECTION, R_ACTION, R_BOOL, R_INT, R_DOUBLE, R_U64, R_ENUM, R_FUEL, R_COOL } RowKind;
@@ -1136,10 +1237,6 @@ static void reset_all_options(Ui *u) {
         set_msg(u, false, "All UI options reset to defaults.");
 }
 
-/* ------------------------------------------------------------------------- */
-/* Run control.                                                              */
-/* ------------------------------------------------------------------------- */
-
 static void draw_all(Ui *u);
 
 static double objective_value(const Settings *s, const Evaluation *v, const char **label, const char **unit) {
@@ -1317,7 +1414,6 @@ static void action_save_json(Ui *u) {
         set_msg(u, true, "Cannot write %s: %s", u->env->json_path, strerror(errno));
         return;
     }
-    /* Internal and planner coordinates both use Minecraft X/Y/Z axes. */
     (void)fprintf(f, "{\"UsedFuel\":{\"name\":\"\",\"FuelTime\":0.0,\"BasePower\":%.10g,\"BaseHeat\":%.10g},"
         "\"SaveVersion\":{\"Major\":1,\"Minor\":2,\"Build\":24,\"Revision\":0,\"MajorRevision\":0,\"MinorRevision\":0},"
         "\"InteriorDimensions\":{\"X\":%d,\"Y\":%d,\"Z\":%d},\"CompressedReactor\":{",
@@ -1366,10 +1462,6 @@ static void run_slice(Ui *u) {
         if (now - slice_start >= 0.04) return;
     }
 }
-
-/* ------------------------------------------------------------------------- */
-/* Drawing.                                                                  */
-/* ------------------------------------------------------------------------- */
 
 static void draw_row(Ui *u, const Row *r, int x, int y, int w, bool sel) {
     Screen *s = &u->scr;
@@ -1463,7 +1555,6 @@ static int draw_blocks(Screen *s, int x, int y, int w, int maxlines, const Block
 
 static void draw_layers(Ui *u, int x, int y, int w, int h, const Settings *s, const int *state) {
     Screen *sc = &u->scr;
-    /* Each preview is one Y layer, with X rows and Z columns. */
     const int lw = s->size_z * 3 - 1, lh = s->size_x + 1;
     int across = (w + 2) / (lw + 2);
     if (across < 1) across = 1;
@@ -1763,10 +1854,6 @@ static void draw_all(Ui *u) {
     scr_flush(s);
 }
 
-/* ------------------------------------------------------------------------- */
-/* Input handling and main loop.                                             */
-/* ------------------------------------------------------------------------- */
-
 static void move_sel(Ui *u, int delta) {
     build_vis(u);
     size_t pos = 0;
@@ -1905,7 +1992,6 @@ static void handle_key(Ui *u, int k) {
         case 'q': case 'Q': case K_CTRL_C: action_quit(u); break;
         default: break;
     }
-    /* A folded section must not hide the selection. */
     build_vis(u);
     bool visible = false;
     for (size_t i = 0; i < u->vis_n; ++i) if (u->vis[i] == u->sel) visible = true;
@@ -1936,8 +2022,12 @@ static void ui_loop(Ui *u) {
             u->dirty = false;
         }
         if (u->state != RUN_RUNNING) {
+#ifdef _WIN32
+            Sleep(40U);
+#else
             struct pollfd p = {.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
             (void)poll(&p, 1, 40);
+#endif
         }
         int k;
         while (!u->quit && (k = read_key()) != K_NONE) {

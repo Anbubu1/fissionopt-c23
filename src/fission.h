@@ -44,13 +44,11 @@ enum {
 #define FISSION_TABU_MAX_CANDIDATES 64
 #define FISSION_NET_SPATIAL_FEATURES 12
 
-/* Minecraft-style block coordinate: X = row, Y = vertical layer, Z = column. */
 typedef struct {
     int x, y, z;
 } Coord;
 
 typedef struct {
-    /* Interior dimensions: X = rows, Y = height/layers, Z = columns. */
     int size_x, size_y, size_z;
     double fuel_base_power, fuel_base_heat;
     int limit[TILE_COUNT];
@@ -182,7 +180,6 @@ double pcg32_unit(Pcg32 *rng);
 void settings_defaults(Settings *settings);
 int settings_validate(const Settings *settings, char *error, size_t error_size);
 
-/* Index a Minecraft-style coordinate: X = row, Y = layer, Z = column. */
 size_t state_index(const Settings *settings, int x, int y, int z);
 void evaluation_init(Evaluation *evaluation);
 void evaluation_destroy(Evaluation *evaluation);

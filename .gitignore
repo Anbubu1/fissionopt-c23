@@ -1,6 +1,8 @@
 /.cache/
 /build/
+/build-windows/
 /fissionopt
+/fissionopt.exe
 /fissionopt.state
 /fissionopt.state.tmp.*
 /benchmark-results/

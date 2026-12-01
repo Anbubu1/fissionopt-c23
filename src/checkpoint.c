@@ -1,4 +1,5 @@
 #include "fission.h"
+#include "platform.h"
 
 #include <errno.h>
 #include <math.h>
@@ -6,7 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #define CHECKPOINT_VERSION 10U
 
@@ -73,7 +73,7 @@ int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, 
         if (error && error_size) (void)snprintf(error, error_size, "out of memory preparing checkpoint path");
         return -1;
     }
-    (void)snprintf(temporary, path_len + 48U, "%s.tmp.%ld", path, (long)getpid());
+    (void)snprintf(temporary, path_len + 48U, "%s.tmp.%ld", path, fission_process_id());
     FILE *f = fopen(temporary, "wb");
     if (!f) {
         if (error && error_size) (void)snprintf(error, error_size, "cannot create checkpoint '%s': %s", temporary, strerror(errno));
@@ -158,12 +158,12 @@ int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, 
     }
     if (!status && has_net && net_save(f, opt->net)) status = -1;
     if (!status && fflush(f)) status = -1;
-    if (!status && fsync(fileno(f))) status = -1;
+    if (!status && fission_fsync(f)) status = -1;
     if (fclose(f)) status = -1;
-    if (!status && rename(temporary, path)) status = -1;
+    if (!status && fission_replace_file(temporary, path)) status = -1;
     if (status) {
         const int saved_errno = errno;
-        (void)unlink(temporary);
+        (void)fission_unlink(temporary);
         if (error && error_size) (void)snprintf(error, error_size, "failed to write checkpoint '%s': %s", path, strerror(saved_errno));
     } else if (error && error_size) error[0] = '\0';
     free(temporary);

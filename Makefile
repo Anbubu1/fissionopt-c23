@@ -3,6 +3,16 @@ PREFIX    ?= /usr/local
 TARGET    := fissionopt
 BUILD_DIR := build
 
+# Cross-compile a 64-bit Windows executable from Linux with mingw-w64.
+WINDOWS_CC      ?= x86_64-w64-mingw32-gcc
+WINDOWS_TARGET  ?= $(TARGET).exe
+WINDOWS_BUILD   ?= build-windows
+WINDOWS_OPT     ?= -O3 -DNDEBUG -fno-math-errno -flto -funroll-loops
+WINDOWS_CPPFLAGS ?= -Isrc -isystem $(INI_DIR) -D_WIN32_WINNT=0x0A00
+WINDOWS_CFLAGS   ?= -std=c23 -MMD -MP -g $(WINDOWS_OPT)
+WINDOWS_LDFLAGS  ?=
+WINDOWS_LDLIBS   ?= -lm -lpsapi
+
 BENCHMARK_DIR ?= benchmark-results
 BENCHMARKS ?= benchmarks
 SMALL_BM ?= $(BENCHMARKS)/small.ini
@@ -23,7 +33,7 @@ LDLIBS   += -lm -ldl
 APP_SOURCES := main fission gpu opt net config checkpoint ui
 OBJECTS     := $(APP_SOURCES:%=$(BUILD_DIR)/%.o) $(BUILD_DIR)/ini.o
 
-.PHONY: all clean deps check-deps install benchmark
+.PHONY: all clean deps check-deps install windows windows-binary benchmark
 all: $(TARGET)
 
 $(TARGET): $(OBJECTS)
@@ -38,6 +48,29 @@ $(BUILD_DIR)/%.o: src/%.c | $(BUILD_DIR)
 $(BUILD_DIR)/ini.o: $(INI_FILES) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $(INI_DIR)/ini.c -o $@
 
+WINDOWS_OBJECTS := $(APP_SOURCES:%=$(WINDOWS_BUILD)/%.o) $(WINDOWS_BUILD)/ini.o
+
+windows:
+	@command -v $(WINDOWS_CC) >/dev/null 2>&1 || { \
+		echo "error: $(WINDOWS_CC) not found; install Arch package mingw-w64-gcc" >&2; \
+		exit 1; \
+	}
+	@$(MAKE) --no-print-directory windows-binary
+
+windows-binary: $(WINDOWS_TARGET)
+
+$(WINDOWS_TARGET): $(WINDOWS_OBJECTS)
+	$(WINDOWS_CC) $(WINDOWS_LDFLAGS) -static -static-libgcc $^ $(WINDOWS_LDLIBS) -o $@
+
+$(WINDOWS_BUILD):
+	mkdir -p $@
+
+$(WINDOWS_BUILD)/%.o: src/%.c | $(WINDOWS_BUILD)
+	$(WINDOWS_CC) $(WINDOWS_CPPFLAGS) $(WINDOWS_CFLAGS) $(WARN) -c $< -o $@
+
+$(WINDOWS_BUILD)/ini.o: $(INI_FILES) | $(WINDOWS_BUILD)
+	$(WINDOWS_CC) $(WINDOWS_CPPFLAGS) $(WINDOWS_CFLAGS) -c $(INI_DIR)/ini.c -o $@
+
 $(INI_FILES):
 	@echo "missing $@; run 'make deps'" >&2; exit 1
 
@@ -47,9 +80,10 @@ install: $(TARGET)
 	install -Dm755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)
 
 clean:
-	rm -rf $(BUILD_DIR) $(TARGET)
+	rm -rf $(BUILD_DIR) $(WINDOWS_BUILD) $(TARGET) $(WINDOWS_TARGET)
 
 -include $(OBJECTS:.o=.d)
+-include $(WINDOWS_OBJECTS:.o=.d)
 
 # Runs each maintained heuristic from a clean initialization with identical settings and seed.
 # Each process stops at the first of the 600-second timeout or 1024 MiB RSS cap.

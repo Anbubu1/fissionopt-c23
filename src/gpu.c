@@ -1,12 +1,11 @@
 #include "fission.h"
+#include "platform.h"
 
-#include <dlfcn.h>
 #include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 typedef int32_t cl_int;
 typedef uint32_t cl_uint;
@@ -127,7 +126,7 @@ typedef struct {
 } PendingEvent;
 
 struct GpuBackend {
-    void *library;
+    FissionLibrary library;
     OpenCLApi api;
     cl_device_id device;
     cl_context context;
@@ -356,7 +355,7 @@ static void set_error(char *error, size_t size, const char *format, ...) {
 }
 
 #define LOAD_FUNCTION(field, symbol_name) do { \
-    void *symbol = dlsym(backend->library, symbol_name); \
+    FissionSymbol symbol = fission_library_symbol(backend->library, symbol_name); \
     if (!symbol) { set_error(error, error_size, "OpenCL loader is missing %s", symbol_name); goto fail; } \
     if (sizeof(backend->api.field) != sizeof(symbol)) { \
         set_error(error, error_size, "unsupported function-pointer ABI for %s", symbol_name); goto fail; \
@@ -365,9 +364,7 @@ static void set_error(char *error, size_t size, const char *format, ...) {
 } while (0)
 
 static uint64_t monotonic_ns(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0U;
-    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+    return fission_monotonic_ns();
 }
 
 static int remember_event(PendingEvent *events, size_t *event_count,
@@ -458,7 +455,7 @@ void evaluator_gpu_destroy(Evaluator *evaluator) {
     if (backend->program) (void)backend->api.ReleaseProgram(backend->program);
     if (backend->queue) (void)backend->api.ReleaseCommandQueue(backend->queue);
     if (backend->context) (void)backend->api.ReleaseContext(backend->context);
-    if (backend->library) (void)dlclose(backend->library);
+    if (backend->library) (void)fission_library_close(backend->library);
     free(backend->host_input);
     free(backend->host_output);
     free(backend);
@@ -501,10 +498,18 @@ int evaluator_gpu_init(Evaluator *evaluator, char *error, size_t error_size) {
         set_error(error, error_size, "out of memory allocating the OpenCL backend");
         return -1;
     }
-    backend->library = dlopen("libOpenCL.so.1", RTLD_NOW | RTLD_LOCAL);
-    if (!backend->library) backend->library = dlopen("libOpenCL.so", RTLD_NOW | RTLD_LOCAL);
+#ifdef _WIN32
+    backend->library = fission_library_open("OpenCL.dll");
+#else
+    backend->library = fission_library_open("libOpenCL.so.1");
+    if (!backend->library) backend->library = fission_library_open("libOpenCL.so");
+#endif
     if (!backend->library) {
+#ifdef _WIN32
+        set_error(error, error_size, "OpenCL loader (OpenCL.dll) is not installed");
+#else
         set_error(error, error_size, "OpenCL loader (libOpenCL.so.1) is not installed");
+#endif
         goto fail;
     }
 
