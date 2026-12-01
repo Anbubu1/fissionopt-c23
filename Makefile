@@ -3,7 +3,6 @@ PREFIX    ?= /usr/local
 TARGET    := fissionopt
 BUILD_DIR := build
 
-# Cross-compile a 64-bit Windows executable from Linux with mingw-w64.
 WINDOWS_CC      ?= x86_64-w64-mingw32-gcc
 WINDOWS_TARGET  ?= $(TARGET).exe
 WINDOWS_BUILD   ?= build-windows
