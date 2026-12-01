@@ -499,17 +499,22 @@ static void out_style(Screen *s, const Cell *c) {
     out_append(s, "m", 1);
 }
 
-static void write_all(const char *data, size_t n) {
+static bool write_all(const char *data, size_t n) {
     while (n) {
         const int w = fission_write(STDOUT_FILENO, data, n);
+
         if (w < 0) {
             if (errno == EINTR) continue;
-            return;
+            return false;
         }
-        if (w == 0) return;
+
+        if (w == 0) return false;
+
         data += w;
         n -= (size_t)w;
     }
+
+    return true;
 }
 
 static void scr_flush(Screen *s) {
@@ -534,8 +539,14 @@ static void scr_flush(Screen *s) {
         }
     }
     out_append(s, "\x1b[0m", 4);
-    write_all(s->out, s->out_len);
-    memcpy(s->prev, s->cur, (size_t)s->rows * (size_t)s->cols * sizeof(Cell));
+    if (!write_all(s->out, s->out_len)) {
+        s->prev_valid = false;
+        return;
+    }
+
+    memcpy(s->prev, s->cur,
+        (size_t)s->rows * (size_t)s->cols * sizeof(Cell));
+
     s->prev_valid = true;
 }
 
@@ -578,7 +589,7 @@ static int term_enter(void) {
     input_mode &= ~(DWORD)(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT |
         ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE);
     input_mode |= ENABLE_EXTENDED_FLAGS;
-    const DWORD output_mode = saved_output_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    const DWORD output_mode = saved_output_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
     if (!SetConsoleMode(terminal_output, output_mode)) return -1;
     if (!SetConsoleMode(terminal_input, input_mode)) {
         (void)SetConsoleMode(terminal_output, saved_output_mode);
