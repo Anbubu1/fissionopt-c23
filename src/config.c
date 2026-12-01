@@ -71,6 +71,27 @@ void print_fuel_types(FILE *stream) {
     }
 }
 
+size_t fuel_preset_count(void) {
+    return sizeof(fuel_presets) / sizeof(fuel_presets[0]);
+}
+
+const char *fuel_preset_at(size_t index, double *power, double *heat) {
+    if (index >= fuel_preset_count()) return nullptr;
+    if (power) *power = fuel_presets[index].power;
+    if (heat) *heat = fuel_presets[index].heat;
+    return fuel_presets[index].name;
+}
+
+size_t cooling_preset_count(void) {
+    return sizeof(cooling_presets) / sizeof(cooling_presets[0]);
+}
+
+const char *cooling_preset_at(size_t index, const double **rates) {
+    if (index >= cooling_preset_count()) return nullptr;
+    if (rates) *rates = cooling_presets[index].rates;
+    return cooling_presets[index].name;
+}
+
 int settings_set_cooling_preset(Settings *settings, const char *preset, char *error, size_t error_size) {
     if (!settings || !preset || !preset[0])
         return 0;

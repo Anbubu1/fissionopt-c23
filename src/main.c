@@ -1,4 +1,5 @@
 #include "fission.h"
+#include "ui.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -34,6 +35,7 @@ typedef struct {
     double timeout_seconds;
     double oom_mib;
     bool ini_template;
+    bool ui;
 } CliOptions;
 
 static volatile sig_atomic_t stop_signal = 0;
@@ -69,6 +71,10 @@ static void print_help(FILE *stream) {
         "                            a named fuel preset. Invalid names list all presets.\n"
         "      --preset NAME        Override INI cooling rates.\n"
         "                            Valid presets: default, e2e, po3.\n"
+        "      --ui                 Open an interactive terminal UI: edit every option with the\n"
+        "                            arrow keys and watch a live preview of the best layout\n"
+        "                            with its metrics. --ini/--continue are optional;\n"
+        "                            other options pre-fill the UI. Needs a terminal.\n"
         "      --gpu                Attempt OpenCL acceleration for batched candidate\n"
         "                            evaluation and the spatial evaluator; fall back to CPU\n"
         "                            when no compatible GPU is available. OpenCL\n\n"
@@ -84,6 +90,8 @@ static void print_help(FILE *stream) {
         "  fissionopt --ini reactor.ini --heuristic tabu --seed 42\n"
         "  fissionopt --ini reactor.ini --heuristic mga --gpu\n"
         "  fissionopt --continue run.state --timeout 600\n"
+        "  fissionopt --ui\n"
+        "  fissionopt --ui --ini reactor.ini --heuristic tabu\n"
         "  fissionopt --ini-template > reactor.ini\n",
         stream);
 }
@@ -113,6 +121,8 @@ static bool print_option_help(FILE *stream, const char *option) {
     } else if (!strcmp(option, "--preset") || !strcmp(option, "preset")) {
         (void)fputs("--preset NAME\nOverride all 30 cooling rates from the INI configuration.\n", stream);
         print_cooling_presets(stream);
+    } else if (!strcmp(option, "--ui") || !strcmp(option, "ui")) {
+        (void)fputs("--ui\nOpen an interactive terminal interface. Arrow keys select and change options (Enter types exact values), r/p/s run, pause and stop, and a live preview shows the best layout and its metrics. --ini or --continue may supply the starting configuration; --heuristic, --seed, --gpu, --timeout, --oom, --fuel-type and --preset pre-fill the matching options. Press ? inside the UI for all keys. Requires an interactive terminal on stdin and stdout.\n", stream);
     } else if (!strcmp(option, "--gpu") || !strcmp(option, "gpu")) {
         (void)fputs("--gpu\nAttempt OpenCL acceleration for batched candidate evaluation and the spatial evaluator. Cooler-accessibility flood fill, the neural network, and search algorithms remain on the CPU. If no compatible OpenCL GPU is available, or GPU execution fails, FissionOpt falls back to the CPU evaluator. OpenCL acceleration should only be considered for interiors of more than 1000 blocks of volume.\n", stream);
     } else {
@@ -175,6 +185,14 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
         }
         if (!strcmp(arg, "--ini-template")) {
             options->ini_template = true;
+            continue;
+        }
+        if (!strcmp(arg, "--ui")) {
+            if (options->ui) {
+                (void)fputs("error: --ui specified more than once\n", stderr);
+                return -1;
+            }
+            options->ui = true;
             continue;
         }
         if (!strcmp(arg, "--gpu")) {
@@ -257,7 +275,7 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
         return -1;
     }
     if (options->ini_template) {
-        if (options->ini_path || options->continue_path || options->state_explicit || options->timeout_set ||
+        if (options->ui || options->ini_path || options->continue_path || options->state_explicit || options->timeout_set ||
             options->oom_set || options->heuristic_set || options->fuel_type_set ||
             options->cooling_preset_set || options->seed_set || options->gpu_set) {
             (void)fputs("error: --ini-template cannot be combined with other options\n", stderr);
@@ -265,7 +283,12 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
         }
         return 1;
     }
-    if ((options->ini_path != nullptr) == (options->continue_path != nullptr)) {
+    if (options->ui) {
+        if (options->ini_path && options->continue_path) {
+            (void)fputs("error: specify at most one of --ini PATH or --continue PATH with --ui\n", stderr);
+            return -1;
+        }
+    } else if ((options->ini_path != nullptr) == (options->continue_path != nullptr)) {
         (void)fputs("error: specify exactly one of --ini PATH or --continue PATH\n", stderr);
         return -1;
     }
@@ -273,11 +296,11 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
         (void)fputs("error: --seed applies only to a new --ini run; checkpoints restore their saved RNG state\n", stderr);
         return -1;
     }
-    if (options->fuel_type_set && !options->ini_path) {
+    if (options->fuel_type_set && (options->continue_path || (!options->ini_path && !options->ui))) {
         (void)fputs("error: --fuel-type can only override a selected INI configuration, not a checkpoint\n", stderr);
         return -1;
     }
-    if (options->cooling_preset_set && !options->ini_path) {
+    if (options->cooling_preset_set && (options->continue_path || (!options->ini_path && !options->ui))) {
         (void)fputs("error: --preset can only override a selected INI configuration, not a checkpoint\n", stderr);
         print_cooling_presets(stderr);
         return -1;
@@ -288,13 +311,13 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
     return 0;
 }
 
-static double monotonic_seconds(void) {
+double monotonic_seconds(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0.0;
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-static double current_rss_mib(void) {
+double current_rss_mib(void) {
     FILE *f = fopen("/proc/self/statm", "r");
     if (f) {
         unsigned long total_pages = 0UL, resident_pages = 0UL;
@@ -311,7 +334,7 @@ static double current_rss_mib(void) {
     return 0.0;
 }
 
-static const char *const preview_codes[TILE_AIR + 1] = {
+const char *const preview_codes[TILE_AIR + 1] = {
     "Wt", "Rs", "Qz", "Au", "Gs", "Lp", "Dm", "He", "Ed", "Ct",
     "Fe", "Em", "Cu", "Sn", "Mg",
     "WT", "RS", "QZ", "AU", "GS", "LP", "DM", "HE", "ED", "CT",
@@ -319,7 +342,7 @@ static const char *const preview_codes[TILE_AIR + 1] = {
     "##", "[]", ".."
 };
 
-static const char *const preview_names[TILE_AIR + 1] = {
+const char *const preview_names[TILE_AIR + 1] = {
     "Water cooler", "Redstone cooler", "Quartz cooler", "Gold cooler",
     "Glowstone cooler", "Lapis cooler", "Diamond cooler", "Helium cooler",
     "Enderium cooler", "Cryotheum cooler", "Iron cooler", "Emerald cooler",
@@ -333,7 +356,7 @@ static const char *const preview_names[TILE_AIR + 1] = {
 };
 
 
-static const unsigned char preview_rgb[TILE_AIR + 1][3] = {
+const unsigned char preview_rgb[TILE_AIR + 1][3] = {
     {  30, 144, 255 },   // Wt
     { 255,   0,   0 },  // Rs
     { 211, 211, 211 },  // Qz
@@ -451,6 +474,121 @@ static void install_signal_handlers(void) {
     (void)sigaction(SIGTERM, &action, nullptr);
 }
 
+static int finish_run(Opt *opt, const Settings *settings, const char *state_path,
+        const char *stop_reason, int exit_status, bool checkpoint_saved) {
+    (void)fprintf(stderr, "\nfissionopt: stopping (%s), heuristic=%s, step=%" PRIu64 ", evaluations=%" PRIu64 ", rss=%.1f MiB\n",
+        stop_reason ? stop_reason : "requested", heuristic_name(opt->heuristic),
+        opt->total_steps, opt->total_evaluations, current_rss_mib());
+
+    char error[512];
+    if (checkpoint_saved)
+        (void)fprintf(stderr, "fissionopt: checkpoint saved to %s\n", state_path);
+    else if (checkpoint_save(state_path, opt, settings, error, sizeof(error))) {
+        (void)fprintf(stderr, "error: checkpoint failed: %s\n", error);
+        exit_status = 1;
+    } else
+        (void)fprintf(stderr, "fissionopt: checkpoint saved to %s\n", state_path);
+
+    if (emit_best_preview(opt, settings)) {
+        (void)fputs("error: failed to write reactor preview to stderr\n", stderr);
+        exit_status = 1;
+    }
+
+    if (opt->evaluator.accessibility_profile_enabled) {
+        const CoolerAccessibilityStats *stats = &opt->evaluator.accessibility_stats;
+        (void)fprintf(stderr,
+            "\naccessibility profile: dequeued=%" PRIu64
+            " neighbor_slots=%" PRIu64 " boundary_skips=%" PRIu64
+            " visited_skips=%" PRIu64 " incompatible_skips=%" PRIu64
+            " accepted=%" PRIu64 "\n",
+            stats->dequeued_cells, stats->neighbor_slots_tested,
+            stats->boundary_skips, stats->visited_skips,
+            stats->incompatible_tile_skips, stats->accepted_nodes);
+        for (int type = 0; type < FISSION_ACTIVE_COOLER_TYPES; ++type) {
+            if (stats->seeds_by_type[type] == 0U) continue;
+            (void)fprintf(stderr, "  boundary_seeds[%s]=%" PRIu64 "\n",
+                tile_name(TILE_ACTIVE_BASE + type), stats->seeds_by_type[type]);
+        }
+    }
+
+    const Evaluation *eval = &opt->best.value;
+    (void)fprintf(stderr, "\nalgorithm: pre-overhaul\nheuristic: %s\nseed: %" PRIu64 "\nsteps: %"PRIu64"\nevaluations: %"PRIu64"\nepisode: %d\nstage: %d\niteration: %d\ndimensions: [%d, %d, %d]\nfuel: [%.10g, %.10g]\nmetrics:\n - power: %.10g\n - heat: %.10g\n - cooling: %.10g\n - net_heat: %.10g\n - duty_cycle: %.10g%%\n - average_power: %.10g\n - average_breeding: %.10g\n - efficiency: %.10g%%\n",
+            heuristic_name(opt->heuristic), opt->seed, opt->total_steps, opt->total_evaluations,
+            opt->n_episode, opt->n_stage, opt->n_iteration,
+            settings->size_x, settings->size_y, settings->size_z,
+            settings->fuel_base_power, settings->fuel_base_heat, eval->power, eval->heat, eval->cooling,
+            eval->net_heat, eval->duty_cycle * 100, eval->avg_power, eval->avg_breed, eval->efficiency * 100.0);
+
+    opt_destroy(opt);
+    return exit_status;
+}
+
+static int run_ui(const CliOptions *cli) {
+    if (!ui_terminal_ok()) {
+        (void)fputs("error: --ui requires an interactive terminal on stdin and stdout (TERM must not be 'dumb')\n", stderr);
+        return 2;
+    }
+    Settings settings;
+    Opt opt;
+    char error[512];
+    UiRunOptions options = {
+        .heuristic = cli->heuristic_set ? cli->heuristic : HEURISTIC_SA,
+        .seed = cli->seed_set ? cli->seed : DEFAULT_SEED,
+        .use_gpu = cli->gpu_set,
+        .timeout_seconds = cli->timeout_set ? cli->timeout_seconds : 0.0,
+        .oom_mib = cli->oom_set ? cli->oom_mib : 0.0,
+    };
+    bool loaded = false;
+    if (cli->continue_path) {
+        if (checkpoint_load(cli->continue_path, &opt, &settings, error, sizeof(error))) {
+            (void)fprintf(stderr, "error: %s\n", error);
+            return 1;
+        }
+        if (cli->heuristic_set && cli->heuristic != opt.heuristic) {
+            (void)fprintf(stderr, "error: checkpoint uses heuristic '%s'; resume it without --heuristic or select the same heuristic\n",
+                heuristic_name(opt.heuristic));
+            opt_destroy(&opt);
+            return 2;
+        }
+        if (cli->gpu_set && evaluator_gpu_init(&opt.evaluator, error, sizeof(error)))
+            (void)fprintf(stderr, "warning: --gpu unavailable (%s); using CPU evaluator\n", error);
+        loaded = true;
+    } else {
+        if (cli->ini_path) {
+            if (load_ini_file(cli->ini_path, &settings, error, sizeof(error))) {
+                (void)fprintf(stderr, "error: %s\n", error);
+                return 2;
+            }
+        } else {
+            settings_defaults(&settings);
+            settings.size_x = settings.size_y = settings.size_z = 7;
+            settings.fuel_base_power = 60.0;
+            settings.fuel_base_heat = 18.0;
+            (void)settings_set_cooling_preset(&settings, "default", error, sizeof(error));
+        }
+        if (settings_set_cooling_preset(&settings, cli->cooling_preset, error, sizeof(error))) {
+            (void)fprintf(stderr, "error: %s\n", error);
+            print_cooling_presets(stderr);
+            return 2;
+        }
+        if (cli->fuel_type_set && settings_set_fuel_type(&settings, cli->fuel_type, error, sizeof(error))) {
+            (void)fprintf(stderr, "error: %s\n", error);
+            print_fuel_types(stderr);
+            return 2;
+        }
+    }
+
+    const UiEnv env = {.state_path = cli->state_path, .json_path = "reactor.json", .stop_signal = &stop_signal};
+    UiResult result;
+    if (ui_run(&settings, &opt, loaded, &options, &env, &result)) {
+        if (loaded) opt_destroy(&opt);
+        (void)fputs("error: failed to initialize the terminal UI\n", stderr);
+        return 1;
+    }
+    if (!result.have_run) return result.status;
+    return finish_run(&opt, &settings, cli->state_path, result.stop_reason, result.status, result.checkpoint_saved);
+}
+
 int main(int argc, char **argv) {
     preview_use_color = stderr_supports_color();
     install_signal_handlers();
@@ -461,6 +599,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (parse_status < 0) return 2;
+    if (cli.ui) return run_ui(&cli);
 
     Settings settings;
     Opt opt;
@@ -554,46 +693,5 @@ int main(int argc, char **argv) {
         }
     }
 
-    (void)fprintf(stderr, "\nfissionopt: stopping (%s), heuristic=%s, step=%" PRIu64 ", evaluations=%" PRIu64 ", rss=%.1f MiB\n",
-        stop_reason ? stop_reason : "requested", heuristic_name(opt.heuristic),
-        opt.total_steps, opt.total_evaluations, current_rss_mib());
-
-    if (checkpoint_save(cli.state_path, &opt, &settings, error, sizeof(error))) {
-        (void)fprintf(stderr, "error: checkpoint failed: %s\n", error);
-        exit_status = 1;
-    } else
-        (void)fprintf(stderr, "fissionopt: checkpoint saved to %s\n", cli.state_path);
-
-    if (emit_best_preview(&opt, &settings)) {
-        (void)fputs("error: failed to write reactor preview to stderr\n", stderr);
-        exit_status = 1;
-    }
-
-    if (opt.evaluator.accessibility_profile_enabled) {
-        const CoolerAccessibilityStats *stats = &opt.evaluator.accessibility_stats;
-        (void)fprintf(stderr,
-            "\naccessibility profile: dequeued=%" PRIu64
-            " neighbor_slots=%" PRIu64 " boundary_skips=%" PRIu64
-            " visited_skips=%" PRIu64 " incompatible_skips=%" PRIu64
-            " accepted=%" PRIu64 "\n",
-            stats->dequeued_cells, stats->neighbor_slots_tested,
-            stats->boundary_skips, stats->visited_skips,
-            stats->incompatible_tile_skips, stats->accepted_nodes);
-        for (int type = 0; type < FISSION_ACTIVE_COOLER_TYPES; ++type) {
-            if (stats->seeds_by_type[type] == 0U) continue;
-            (void)fprintf(stderr, "  boundary_seeds[%s]=%" PRIu64 "\n",
-                tile_name(TILE_ACTIVE_BASE + type), stats->seeds_by_type[type]);
-        }
-    }
-
-    const Evaluation *eval = &opt.best.value;
-    (void)fprintf(stderr, "\nalgorithm: pre-overhaul\nheuristic: %s\nseed: %" PRIu64 "\nsteps: %"PRIu64"\nevaluations: %"PRIu64"\nepisode: %d\nstage: %d\niteration: %d\ndimensions: [%d, %d, %d]\nfuel: [%.10g, %.10g]\nmetrics:\n - power: %.10g\n - heat: %.10g\n - cooling: %.10g\n - net_heat: %.10g\n - duty_cycle: %.10g%%\n - average_power: %.10g\n - average_breeding: %.10g\n - efficiency: %.10g%%\n",
-            heuristic_name(opt.heuristic), opt.seed, opt.total_steps, opt.total_evaluations,
-            opt.n_episode, opt.n_stage, opt.n_iteration,
-            settings.size_x, settings.size_y, settings.size_z,
-            settings.fuel_base_power, settings.fuel_base_heat, eval->power, eval->heat, eval->cooling,
-            eval->net_heat, eval->duty_cycle * 100, eval->avg_power, eval->avg_breed, eval->efficiency * 100.0);
-
-    opt_destroy(&opt);
-    return exit_status;
+    return finish_run(&opt, &settings, cli.state_path, stop_reason, exit_status, false);
 }

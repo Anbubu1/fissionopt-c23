@@ -16,6 +16,8 @@ fissionopt --ini reactor.ini --timeout 3600
 fissionopt --ini reactor.ini --oom 1024 --state run.state
 fissionopt --continue run.state --timeout 600
 fissionopt --ini-template > reactor.ini
+fissionopt --ui
+fissionopt --ui --ini reactor.ini --heuristic tabu
 fissionopt --help
 fissionopt --help --timeout
 ```
@@ -27,6 +29,16 @@ The checkpoint contains the configuration, current and best samples, optimizer c
 The MLP replay pool holds up to one million feature vectors. At the maximum 82 features per vector, its feature storage alone can reach about 626 MiB, before target values and network/workspace allocations. The feature vector includes block and invalid-block histograms, evaluator statistics, and coarse spatial counts for fuel cells, moderators, normal coolers, and active coolers. Setting `[neural_net] use_neural_net = false` avoids this pool and the network. `--oom` checks resident memory after each optimizer step; it is a soft cap, not an allocator-level limit.
 
 `--timeout N` and `--oom N` are checked after each complete optimizer step. OOM is based on the process resident set size (RSS), read from `/proc/self/statm` on Linux. It is a graceful soft cap: one indivisible optimizer step can temporarily take the process beyond the configured threshold before the next check.
+
+## Terminal UI
+
+`fissionopt --ui` opens a full-screen terminal interface modelled on the original FissionOpt web page: the same settings (core size, fuel, goal, symmetry, block limits, cooling rates) plus the search options of this build, next to a live preview of the best design found so far.
+
+- **Left panel, settings.** Move with Up/Down, change values with Left/Right (Shift+Left/Right changes by ×10), press Enter to type an exact value or toggle, and Backspace to reset an option to its starting value. Tab / Shift+Tab jump between sections; Left/Right on a section header folds it. Fuel presets and cooling presets can be cycled or typed by name. Options that the selected heuristic ignores are dimmed. Invalid combinations are reported live at the bottom.
+- **Right panel, live preview.** Objective value, the web page's eight metrics (max power, heat, cooling, net heat, duty cycle, fuel use rate, efficiency, average power), step/evaluation counts and throughput, elapsed time, RSS, heuristic-specific status, a sparkline of the best objective (and of the training loss for MLP), block counts including casing, and the best layout drawn layer by layer in colour (`rows = y`, `columns = z`; active coolers are uppercase and underlined). PgUp/PgDn page through layers when they do not fit.
+- **Run control.** `r` starts a run (or pauses/resumes), `p` pauses, `s` stops, `c` continues a finished run, `j` writes `reactor.json` for NC-Reactor-Planner (same format as the web page's *Save JSON*), `q` quits, `?` shows all keys and the tile legend. Settings are locked while a run is active, except the timeout and RSS cap.
+- **Checkpoints and reports.** Whenever a run ends (stop, timeout, RSS cap, signal, error, quit) the checkpoint is written to `--state`, and on exit the usual summary and plain-text layout are printed to stderr. `--continue run.state --ui` opens the UI paused on the restored run.
+- Terminals narrower than 100 columns show one panel at a time; `v` switches between them. The minimum size is 60×18. Truecolor is used when `COLORTERM` advertises it, otherwise 256 colours.
 
 ## INI format
 
@@ -55,9 +67,10 @@ The objective is `power`, `breeder`, or `efficiency`. Boolean values accept `tru
 | `--seed U64` | Set the decimal unsigned 64-bit PRNG seed for a new run (default `5489`). |
 | `--fuel-type NAME` | Override INI fuel power/heat using a named preset. |
 | `--preset NAME` | Override INI cooling rates using `default` (default), `e2e`, or `po3`. |
+| `--ui` | Open the interactive terminal UI (see [Terminal UI](#terminal-ui)). `--ini` or `--continue` is optional; `--heuristic`, `--seed`, `--gpu`, `--timeout`, `--oom`, `--fuel-type` and `--preset` pre-fill the matching options. Requires an interactive terminal. |
 | `--gpu` | Attempt OpenCL acceleration for batched candidate evaluation and the spatial evaluator; fall back to CPU if unavailable. OpenCL acceleration should only be considered for interiors of more than 1000 blocks of volume. |
 
-Only one of `--ini` and `--continue` may be specified. A checkpoint is written when timeout, OOM, SIGINT, SIGTERM, or an optimizer error stops the run.
+Only one of `--ini` and `--continue` may be specified (with `--ui` both are optional, but still mutually exclusive). A checkpoint is written when timeout, OOM, SIGINT, SIGTERM, or an optimizer error stops the run.
 
 ## Heuristics
 
