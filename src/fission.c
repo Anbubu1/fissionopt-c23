@@ -110,6 +110,7 @@ int settings_validate(const Settings *s, char *error, size_t error_size) {
 #undef FAIL
 }
 
+/* X selects a row, Y a vertical layer, and Z a column (fastest-varying). */
 size_t state_index(const Settings *s, int x, int y, int z) {
     return ((size_t)x * (size_t)s->size_y + (size_t)y) * (size_t)s->size_z + (size_t)z;
 }

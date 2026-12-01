@@ -556,9 +556,9 @@ static void build_rows(Ui *u) {
     add_action(u, "Quit", A_QUIT, "Stop any run, save the checkpoint and print the final report (q).");
 
     add_section(u, S_CORE, "Core");
-    add_field(u, S_CORE, "Size X (layers)", R_INT, TGT_SETTINGS, SO(size_x), 1, 999, 1, 0, "Interior size along x; each x value is one layer in the preview.");
-    add_field(u, S_CORE, "Size Y (rows)", R_INT, TGT_SETTINGS, SO(size_y), 1, 999, 1, 0, "Interior size along y; rows inside a layer.");
-    add_field(u, S_CORE, "Size Z (columns)", R_INT, TGT_SETTINGS, SO(size_z), 1, 999, 1, 0, "Interior size along z; columns inside a layer.");
+    add_field(u, S_CORE, "Size X (rows)", R_INT, TGT_SETTINGS, SO(size_x), 1, 999, 1, 0, "Minecraft X axis: rows across each horizontal layer.");
+    add_field(u, S_CORE, "Size Y (height/layers)", R_INT, TGT_SETTINGS, SO(size_y), 1, 999, 1, 0, "Minecraft Y axis: vertical height, shown as separate layers.");
+    add_field(u, S_CORE, "Size Z (columns)", R_INT, TGT_SETTINGS, SO(size_z), 1, 999, 1, 0, "Minecraft Z axis: columns across each horizontal layer.");
     add_field(u, S_CORE, "Fuel preset", R_FUEL, TGT_SETTINGS, 0, 0, 0, 0, 0, "Left/Right cycles presets; Enter types a name such as e2e-lecm-247-oxide.");
     add_field(u, S_CORE, "Fuel base power (RF/t)", R_DOUBLE, TGT_SETTINGS, SO(fuel_base_power), 1e-6, 1e12, 0, 0, "Base power from the fuel tooltip (not JEI).");
     add_field(u, S_CORE, "Fuel base heat (H/t)", R_DOUBLE, TGT_SETTINGS, SO(fuel_base_heat), 1e-6, 1e12, 0, 0, "Base heat from the fuel tooltip (not JEI).");
@@ -567,9 +567,9 @@ static void build_rows(Ui *u) {
     u->rows[u->row_n - 1].label_count = 3;
     add_field(u, S_CORE, "Active coolers accessible", R_BOOL, TGT_SETTINGS, SO(ensure_active_cooler_accessible), 0, 1, 1, 0, "Active coolers need a path of air / their own type to the casing.");
     add_field(u, S_CORE, "Heat neutral only", R_BOOL, TGT_SETTINGS, SO(ensure_heat_neutral), 0, 1, 1, 0, "Reject designs whose heat production exceeds cooling.");
-    add_field(u, S_CORE, "Symmetry X", R_BOOL, TGT_SETTINGS, SO(sym_x), 0, 1, 1, 0, "Mirror mutations across x. Symmetry usually gives better reactors, faster.");
-    add_field(u, S_CORE, "Symmetry Y", R_BOOL, TGT_SETTINGS, SO(sym_y), 0, 1, 1, 0, "Mirror mutations across y.");
-    add_field(u, S_CORE, "Symmetry Z", R_BOOL, TGT_SETTINGS, SO(sym_z), 0, 1, 1, 0, "Mirror mutations across z.");
+    add_field(u, S_CORE, "Symmetry X (rows)", R_BOOL, TGT_SETTINGS, SO(sym_x), 0, 1, 1, 0, "Mirror mutations across the X row axis. Symmetry usually gives better reactors, faster.");
+    add_field(u, S_CORE, "Symmetry Y (height)", R_BOOL, TGT_SETTINGS, SO(sym_y), 0, 1, 1, 0, "Mirror mutations across the vertical Y axis.");
+    add_field(u, S_CORE, "Symmetry Z (columns)", R_BOOL, TGT_SETTINGS, SO(sym_z), 0, 1, 1, 0, "Mirror mutations across the Z column axis.");
     add_field(u, S_CORE, "Neural network", R_BOOL, TGT_SETTINGS, SO(use_neural_net), 0, 1, 1, HB(HEURISTIC_MLP), "MLP only: needs more memory (replay pool up to ~626 MiB).");
 
     add_section(u, S_SEARCH, "Search");
@@ -1042,10 +1042,11 @@ static void action_save_json(Ui *u) {
         set_msg(u, true, "Cannot write %s: %s", u->env->json_path, strerror(errno));
         return;
     }
+    /* Internal and planner coordinates both use Minecraft X/Y/Z axes. */
     (void)fprintf(f, "{\"UsedFuel\":{\"name\":\"\",\"FuelTime\":0.0,\"BasePower\":%.10g,\"BaseHeat\":%.10g},"
         "\"SaveVersion\":{\"Major\":1,\"Minor\":2,\"Build\":24,\"Revision\":0,\"MajorRevision\":0,\"MinorRevision\":0},"
         "\"InteriorDimensions\":{\"X\":%d,\"Y\":%d,\"Z\":%d},\"CompressedReactor\":{",
-        s->fuel_base_power, s->fuel_base_heat, s->size_z, s->size_x, s->size_y);
+        s->fuel_base_power, s->fuel_base_heat, s->size_x, s->size_y, s->size_z);
     bool first_type = true;
     for (int t = 0; t < TILE_COUNT; ++t) {
         char name[40];
@@ -1058,7 +1059,7 @@ static void action_save_json(Ui *u) {
                 for (int z = 0; z < s->size_z; ++z) {
                     if (state[state_index(s, x, y, z)] != t) continue;
                     if (first_pos) (void)fprintf(f, "%s\"%s\":[", first_type ? "" : ",", name);
-                    (void)fprintf(f, "%s{\"X\":%d,\"Y\":%d,\"Z\":%d}", first_pos ? "" : ",", z + 1, x + 1, y + 1);
+                    (void)fprintf(f, "%s{\"X\":%d,\"Y\":%d,\"Z\":%d}", first_pos ? "" : ",", x + 1, y + 1, z + 1);
                     first_pos = first_type = false;
                 }
         if (!first_pos) (void)fputc(']', f);
@@ -1187,31 +1188,32 @@ static int draw_blocks(Screen *s, int x, int y, int w, int maxlines, const Block
 
 static void draw_layers(Ui *u, int x, int y, int w, int h, const Settings *s, const int *state) {
     Screen *sc = &u->scr;
-    const int lw = s->size_z * 3 - 1, lh = s->size_y + 1;
+    /* Each preview is one Y layer, with X rows and Z columns. */
+    const int lw = s->size_z * 3 - 1, lh = s->size_x + 1;
     int across = (w + 2) / (lw + 2);
     if (across < 1) across = 1;
-    int down = (h - 1 + 1) / (lh + 1);
+    int down = h / (lh + 1);
     if (down < 1) down = 1;
     const int per_page = across * down;
-    const int pages = (s->size_x + per_page - 1) / per_page;
+    const int pages = (s->size_y + per_page - 1) / per_page;
     u->layers_per_page = per_page;
     u->layer_pages = pages;
     if (u->layer_page >= pages) u->layer_page = pages - 1;
     if (u->layer_page < 0) u->layer_page = 0;
     const int first = u->layer_page * per_page;
-    const int last = first + per_page < s->size_x ? first + per_page : s->size_x;
-    scr_printf(sc, x, y, ST_HEAD, "Layers %d-%d of %d", first + 1, last, s->size_x);
-    scr_printf(sc, x + 22, y, ST_DIM, "rows = y, columns = z%s", pages > 1 ? "  PgUp/PgDn: page" : "");
+    const int last = first + per_page < s->size_y ? first + per_page : s->size_y;
+    scr_printf(sc, x, y, ST_HEAD, "Y layers %d-%d of %d", first + 1, last, s->size_y);
+    scr_printf(sc, x + 22, y, ST_DIM, "X = rows, Z = columns%s", pages > 1 ? "  PgUp/PgDn: page" : "");
     for (int i = 0; first + i < last; ++i) {
         const int layer = first + i;
         const int ox = x + (i % across) * (lw + 2);
         const int oy = y + 1 + (i / across) * (lh + 1);
-        scr_printf(sc, ox, oy, ST_BOLD, "Layer %d", layer + 1);
-        for (int j = 0; j < s->size_y && oy + 1 + j < y + h; ++j) {
-            for (int k = 0; k < s->size_z && ox + k * 3 < x + w; ++k) {
-                int tile = state ? state[state_index(s, layer, j, k)] : TILE_AIR;
+        scr_printf(sc, ox, oy, ST_BOLD, "Layer %d (y=%d)", layer + 1, layer);
+        for (int row = 0; row < s->size_x && oy + 1 + row < y + h; ++row) {
+            for (int column = 0; column < s->size_z && ox + column * 3 < x + w; ++column) {
+                int tile = state ? state[state_index(s, row, layer, column)] : TILE_AIR;
                 if (tile < 0 || tile > TILE_AIR) tile = TILE_AIR;
-                scr_text(sc, ox + k * 3, oy + 1 + j, preview_codes[tile], tile_style(tile));
+                scr_text(sc, ox + column * 3, oy + 1 + row, preview_codes[tile], tile_style(tile));
             }
         }
     }
@@ -1321,7 +1323,7 @@ static void draw_preview(Ui *u, int px, int py, int pw, int ph) {
     yy += mrows + 1;
 
     const bool mlp = u->opt_alive && u->opt->heuristic == HEURISTIC_MLP && u->opt->net;
-    const int want_layers = s->size_y + 2;
+    const int want_layers = s->size_x + 2;
     bool sb = n_entries > 0 || total > 0, ss = u->opt_alive, sp = true;
     int block_lines = 0, spark_lines = mlp ? 2 : 1;
     block_lines = draw_blocks(sc, x, 0, w, 4, entries, n_entries, casing, false);
@@ -1368,7 +1370,7 @@ static void draw_preview(Ui *u, int px, int py, int pw, int ph) {
         } else {
             const int mx = s->sym_x ? s->size_x / 2 : 0, my = s->sym_y ? s->size_y / 2 : 0, mz = s->sym_z ? s->size_z / 2 : 0;
             const size_t orbits = (size_t)(s->size_x - mx) * (size_t)(s->size_y - my) * (size_t)(s->size_z - mz);
-            scr_printf(sc, x, yy, ST_NORMAL, "Interior %dx%dx%d = %zu blocks, %zu independent positions", s->size_x, s->size_y, s->size_z, volume, orbits);
+            scr_printf(sc, x, yy, ST_NORMAL, "X/Y/Z %d/%d/%d (rows/layers/columns) = %zu blocks, %zu independent positions", s->size_x, s->size_y, s->size_z, volume, orbits);
             scr_printf(sc, x, yy + 1, ST_DIM, "heuristic %s, goal %s, casing %zu blocks", heuristic_name(u->run.heuristic), goal_labels[s->goal < 0 || s->goal > 2 ? 0 : s->goal], casing);
         }
         yy += 3;

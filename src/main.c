@@ -441,14 +441,14 @@ static int emit_best_preview(const Opt *opt, const Settings *s) {
     }
 
     if (fprintf(stderr,
-            "Interior size: [%d, %d, %d]\n"
-            "Each section is one y-layer; rows run along x and columns along z.\n"
+            "Interior size [X rows, Y layers, Z columns]: [%d, %d, %d]\n"
+            "Each section fixes Y (height); rows run along X and columns along Z.\n"
             "The outer casing is not shown; only interior blocks are optimized.\n\n",
             s->size_x, s->size_y, s->size_z) < 0) return -1;
 
-    for (int x = 0; x < s->size_x; ++x) {
-        if (fprintf(stderr, "Layer %d (y=%d)\n", x + 1, x) < 0) return -1;
-        for (int y = 0; y < s->size_y; ++y) {
+    for (int y = 0; y < s->size_y; ++y) {
+        if (fprintf(stderr, "Layer %d (y=%d)\n", y + 1, y) < 0) return -1;
+        for (int x = 0; x < s->size_x; ++x) {
             if (fputs("  ", stderr) == EOF) return -1;
             for (int z = 0; z < s->size_z; ++z) {
                 const int tile = opt->best.state[state_index(s, x, y, z)];
@@ -518,7 +518,7 @@ static int finish_run(Opt *opt, const Settings *settings, const char *state_path
     }
 
     const Evaluation *eval = &opt->best.value;
-    (void)fprintf(stderr, "\nalgorithm: pre-overhaul\nheuristic: %s\nseed: %" PRIu64 "\nsteps: %"PRIu64"\nevaluations: %"PRIu64"\nepisode: %d\nstage: %d\niteration: %d\ndimensions: [%d, %d, %d]\nfuel: [%.10g, %.10g]\nmetrics:\n - power: %.10g\n - heat: %.10g\n - cooling: %.10g\n - net_heat: %.10g\n - duty_cycle: %.10g%%\n - average_power: %.10g\n - average_breeding: %.10g\n - efficiency: %.10g%%\n",
+    (void)fprintf(stderr, "\nalgorithm: pre-overhaul\nheuristic: %s\nseed: %" PRIu64 "\nsteps: %"PRIu64"\nevaluations: %"PRIu64"\nepisode: %d\nstage: %d\niteration: %d\ndimensions [X rows, Y layers, Z columns]: [%d, %d, %d]\nfuel: [%.10g, %.10g]\nmetrics:\n - power: %.10g\n - heat: %.10g\n - cooling: %.10g\n - net_heat: %.10g\n - duty_cycle: %.10g%%\n - average_power: %.10g\n - average_breeding: %.10g\n - efficiency: %.10g%%\n",
             heuristic_name(opt->heuristic), opt->seed, opt->total_steps, opt->total_evaluations,
             opt->n_episode, opt->n_stage, opt->n_iteration,
             settings->size_x, settings->size_y, settings->size_z,
