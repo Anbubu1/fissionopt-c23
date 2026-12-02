@@ -951,6 +951,84 @@ int sample_copy(Sample *dst, const Sample *src, const Settings *s) {
     return 0;
 }
 
+const char *overhaul_tile_code(int tile) {
+    static const char *const codes[OV_AIR + 1] = {
+        "Wt", "Fe", "Rs", "Qz", "Ob", "Nr", "Gs", "Lp", "Au", "Pm",
+        "Sm", "En", "Pr", "Dm", "Em", "Cu", "Sn", "Pb", "B ", "Li",
+        "Mg", "Mn", "Al", "Ag", "Fl", "Vi", "Cb", "As", "N ", "He",
+        "Ed", "Cr", "##", "==", "--", "=)", "-)", "<>", "><", "[]", ".."
+    };
+    return tile >= 0 && tile <= OV_AIR ? codes[tile] : "??";
+}
+
+const char *overhaul_tile_display_name(int tile) {
+    static const char *const names[OV_AIR + 1] = {
+        "Water", "Iron", "Redstone", "Quartz", "Obsidian", "Nether Bricks",
+        "Glowstone", "Lapis", "Gold", "Prismarine", "Slime", "End Stone",
+        "Purpur", "Diamond", "Emerald", "Copper", "Tin", "Lead", "Boron",
+        "Lithium", "Magnesium", "Manganese", "Aluminum", "Silver", "Fluorite",
+        "Villiaumite", "Carobbiite", "Arsenic", "Niobium", "Helium", "Enderium",
+        "Cryotheum", "Graphite", "Beryllium", "Heavy Water", "Beryllium-Carbon",
+        "Lead-Steel", "Boron-Silver", "Irradiator", "Conductor", "Air"
+    };
+    if (tile >= 0 && tile <= OV_AIR) return names[tile];
+    if (tile >= OV_CELL_BASE && tile < TILE_STORAGE_COUNT) {
+        static _Thread_local char cell_name[40];
+        (void)snprintf(cell_name, sizeof(cell_name), "Fuel cell #%d",
+            (tile - OV_CELL_BASE) / 4 + 1);
+        return cell_name;
+    }
+    return "Unknown";
+}
+
+const unsigned char *overhaul_tile_rgb(int tile) {
+    static const unsigned char colors[OV_AIR + 1][3] = {
+        {  30, 144, 255 }, // Wt
+        { 245, 222, 179 }, // Fe
+        { 255,   0,   0 }, // Rs
+        { 211, 211, 211 }, // Qz
+        {  75,   0, 130 }, // Ob
+        { 128,   0,   0 }, // Nr
+        { 221, 204,   0 }, // Gs
+        {   0,   0, 255 }, // Lp
+        { 255, 215,   0 }, // Au
+        { 102, 205, 170 }, // Pm
+        { 144, 238, 144 }, // Sm
+        { 236, 248, 180 }, // En
+        { 186,  85, 211 }, // Pr
+        { 176, 224, 230 }, // Dm
+        {   0, 128,   0 }, // Em
+        { 165,  42,  42 }, // Cu
+        { 176, 196, 222 }, // Sn
+        {  47,  79,  79 }, // Pb
+        { 192, 192, 192 }, // B
+        { 230, 230, 250 }, // Li
+        { 255, 192, 203 }, // Mg
+        { 170, 175, 204 }, // Mn
+        { 212, 244, 233 }, // Al
+        { 255, 228, 225 }, // Ag
+        { 141, 174, 153 }, // Fl
+        { 154, 113,  97 }, // Vi
+        { 158, 166,  84 }, // Cb
+        { 143, 146, 132 }, // As
+        {  66, 166,  73 }, // N
+        { 240, 128, 128 }, // He
+        {   0, 128, 128 }, // Ed
+        {   0, 191, 255 }, // Cr
+        {   0,   0,   0 }, // ##:
+        { 205, 215, 188 }, // ==:
+        { 102,  71, 212 }, // --:
+        { 194, 153, 109 }, // =):
+        { 144, 103,  59 }, // -):
+        { 128, 128, 128 }, // <>:
+        { 128, 128, 128 }, // ><:
+        { 128, 128, 128 }, // []:
+        { 255, 255, 255 }  // ..:
+    };
+    static const unsigned char other[3] = {128, 128, 128};
+    return tile >= 0 && tile <= OV_AIR ? colors[tile] : other;
+}
+
 const char *overhaul_tile_name(int tile) {
     static const char *const names[OV_AIR + 1] = {
         "water", "iron", "redstone", "quartz", "obsidian", "nether_brick",

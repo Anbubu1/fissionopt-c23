@@ -427,17 +427,11 @@ static const char *preview_code_for(const Settings *s, int tile, char code[3]) {
         code[2] = '\0';
         return code;
     }
-    static const char *const codes[OV_AIR] = {
-        "Wt", "Fe", "Rs", "Qz", "Ob", "Nb", "Gs", "Lp", "Au", "Pm",
-        "Sl", "Es", "Pu", "Dm", "Em", "Cu", "Sn", "Pb", "B ", "Li",
-        "Mg", "Mn", "Al", "Ag", "Fl", "Vi", "Cb", "As", "N ", "He",
-        "Ed", "Cr", "M1", "M2", "M3", "R1", "R2", "Sh", "Ir", "Cn"
-    };
-    return tile >= 0 && tile < OV_AIR ? codes[tile] : "??";
+    return overhaul_tile_code(tile);
 }
 
 static const char *preview_name_for(const Settings *s, int tile) {
-    return s->algorithm == ALGORITHM_OVERHAUL ? overhaul_tile_name(tile) : preview_names[tile];
+    return s->algorithm == ALGORITHM_OVERHAUL ? overhaul_tile_display_name(tile) : preview_names[tile];
 }
 
 static int print_preview_code(const Settings *s, int tile) {
@@ -449,10 +443,9 @@ static int print_preview_code(const Settings *s, int tile) {
             (unsigned)preview_rgb[tile][0], (unsigned)preview_rgb[tile][1],
             (unsigned)preview_rgb[tile][2], value);
     }
-    const unsigned r = (unsigned)((tile * 67 + 53) % 220 + 25);
-    const unsigned g = (unsigned)((tile * 43 + 91) % 220 + 25);
-    const unsigned b = (unsigned)((tile * 29 + 131) % 220 + 25);
-    return fprintf(stderr, "\\x1b[38;2;%u;%u;%um%s\\x1b[0m", r, g, b, value);
+    const unsigned char *rgb = overhaul_tile_rgb(tile);
+    return fprintf(stderr, "\\x1b[38;2;%u;%u;%um%s\\x1b[0m",
+        (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2], value);
 }
 
 static int emit_best_preview(const Opt *opt, const Settings *s) {

@@ -887,6 +887,24 @@ static Style tile_style(int tile) {
     return st;
 }
 
+static Style overhaul_tile_style(int tile) {
+    const unsigned char *rgb = overhaul_tile_rgb(tile);
+    const unsigned r = rgb[0], g = rgb[1], b = rgb[2];
+    const unsigned lum = (299U * r + 587U * g + 114U * b) / 1000U;
+    return (Style){lum > 140U ? COL_RGB(0, 0, 0) : COL_RGB(255, 255, 255),
+        COL_RGB(r, g, b), tile < 0 || tile > OV_AIR ? ATTR_DIM : 0};
+}
+
+static const char *overhaul_ui_code(int tile, char code[4]) {
+    if (tile >= OV_CELL_BASE && tile < TILE_STORAGE_COUNT) {
+        code[0] = 'F';
+        code[1] = (char)('0' + ((tile - OV_CELL_BASE) / 4) % 10);
+        code[2] = '\0';
+        return code;
+    }
+    return overhaul_tile_code(tile);
+}
+
 typedef enum { RUN_IDLE, RUN_RUNNING, RUN_PAUSED, RUN_DONE } RunState;
 typedef enum { R_SECTION, R_ACTION, R_BOOL, R_INT, R_DOUBLE, R_U64, R_ENUM, R_FUEL, R_COOL, R_OV_FUEL_PRESET } RowKind;
 typedef enum { A_NONE, A_RUN, A_STOP, A_SAVE, A_QUIT, A_ADD_FUEL, A_REMOVE_FUEL } Action;
@@ -1098,7 +1116,7 @@ static void build_rows(Ui *u) {
     add_section(u, S_LIMITS, "Block limits");
     if (u->edit.algorithm == ALGORITHM_OVERHAUL) {
         for (int t = 0; t < OV_AIR; ++t) {
-            const char *name = overhaul_tile_name(t);
+            const char *name = overhaul_tile_display_name(t);
             add_field(u, S_LIMITS, name ? name : "Block", R_INT, TGT_SETTINGS,
                 SO(limit) + (size_t)t * sizeof(int), -1, 1e9, 1, 0, "Maximum physical block count: inf = unlimited, 0 = disabled.");
             u->rows[u->row_n - 1].tile = t;
@@ -1870,9 +1888,11 @@ static void draw_row(Ui *u, const Row *r, int x, int y, int w, bool sel) {
     }
     int lx = x + 1;
     if (r->tile >= 0) {
-        const char *code = u->edit.algorithm == ALGORITHM_OVERHAUL ? "OV " :
+        const bool overhaul = u->edit.algorithm == ALGORITHM_OVERHAUL;
+        char code_buf[4] = {0};
+        const char *code = overhaul ? overhaul_ui_code(r->tile, code_buf) :
             (r->tile >= 0 && r->tile <= TILE_AIR ? preview_codes[r->tile] : "?? ");
-        scr_text(s, lx, y, code, tile_style(r->tile));
+        scr_text(s, lx, y, code, overhaul ? overhaul_tile_style(r->tile) : tile_style(r->tile));
         lx += 3;
     }
     if (r->kind == R_ACTION) {
@@ -1973,7 +1993,7 @@ static int cmp_blocks(const void *a, const void *b) {
     return x->tile - y->tile;
 }
 
-static int draw_blocks(Screen *s, int x, int y, int w, int maxlines, const BlockCount *e, size_t n, size_t casing, bool draw) {
+static int draw_blocks(Screen *s, const Settings *settings, int x, int y, int w, int maxlines, const BlockCount *e, size_t n, size_t casing, bool draw) {
     int line = 0, cx = 0;
     for (size_t i = 0; i <= n; ++i) {
         char num[48];
@@ -1988,8 +2008,12 @@ static int draw_blocks(Screen *s, int x, int y, int w, int maxlines, const Block
         if (line >= maxlines) return maxlines;
         if (draw) {
             if (!is_casing) {
-                const char *code = e[i].tile >= 0 && e[i].tile <= TILE_AIR ? preview_codes[e[i].tile] : "OV ";
-                scr_text(s, x + cx, y + line, code, tile_style(e[i].tile));
+                const bool overhaul = settings->algorithm == ALGORITHM_OVERHAUL;
+                char code_buf[4] = {0};
+                const char *code = overhaul ? overhaul_ui_code(e[i].tile, code_buf) :
+                    (e[i].tile >= 0 && e[i].tile <= TILE_AIR ? preview_codes[e[i].tile] : "?? ");
+                scr_text(s, x + cx, y + line, code,
+                    overhaul ? overhaul_tile_style(e[i].tile) : tile_style(e[i].tile));
             }
             scr_text(s, x + cx + (is_casing ? 0 : 2), y + line, num, ST_NORMAL);
         }
@@ -2022,16 +2046,13 @@ static void draw_layers(Ui *u, int x, int y, int w, int h, const Settings *s, co
         scr_printf(sc, ox, oy, ST_BOLD, "Layer %d (y=%d)", layer + 1, layer);
         for (int row = 0; row < s->size_x && oy + 1 + row < y + h; ++row) {
             for (int column = 0; column < s->size_z && ox + column * 3 < x + w; ++column) {
-                int tile = state ? state[state_index(s, row, layer, column)] : TILE_AIR;
+                int tile = state ? state[state_index(s, row, layer, column)] : settings_tile_air(s);
                 if (tile < 0 || tile >= TILE_STORAGE_COUNT) tile = settings_tile_air(s);
                 if (s->algorithm == ALGORITHM_OVERHAUL) {
-                    char code[4] = "?? ";
-                    if (tile == settings_tile_air(s)) memcpy(code, ".. ", 3);
-                    else if (tile < OV_CELL_BASE) {
-                        const char *name = overhaul_tile_name(tile);
-                        if (name && name[0]) { code[0] = name[0]; code[1] = name[1] ? name[1] : ' '; }
-                    } else { code[0] = 'F'; code[1] = (char)('0' + ((tile - OV_CELL_BASE) / 4) % 10); }
-                    scr_text(sc, ox + column * 3, oy + 1 + row, code, tile_style(-1));
+                    char code_buf[4] = {0};
+                    const char *code = overhaul_ui_code(tile, code_buf);
+                    scr_text(sc, ox + column * 3, oy + 1 + row, code,
+                        overhaul_tile_style(tile));
                 } else {
                     if (tile < 0 || tile > TILE_AIR) tile = TILE_AIR;
                     scr_text(sc, ox + column * 3, oy + 1 + row, preview_codes[tile], tile_style(tile));
@@ -2148,7 +2169,7 @@ static void draw_preview(Ui *u, int px, int py, int pw, int ph) {
     const int want_layers = s->size_x + 2;
     bool sb = n_entries > 0 || total > 0, ss = u->opt_alive, sp = true;
     int block_lines = 0, spark_lines = mlp ? 2 : 1;
-    block_lines = draw_blocks(sc, x, 0, w, 4, entries, n_entries, casing, false);
+    block_lines = draw_blocks(sc, s, x, 0, w, 4, entries, n_entries, casing, false);
     for (;;) {
         const int used = (sp ? 3 : 0) + (ss ? spark_lines : 0) + (sb ? block_lines : 0) + ((sp || ss || sb) ? 1 : 0);
         if (h - (yy - y) - used >= want_layers || (!sb && !ss && !sp)) break;
@@ -2215,7 +2236,7 @@ static void draw_preview(Ui *u, int px, int py, int pw, int ph) {
             ++yy;
         }
     }
-    if (sb) yy += draw_blocks(sc, x, yy, w, 4, entries, n_entries, casing, true);
+    if (sb) yy += draw_blocks(sc, s, x, yy, w, 4, entries, n_entries, casing, true);
     if (sp || ss || sb) ++yy;
     if (h - (yy - y) >= 2) draw_layers(u, x, yy, w, h - (yy - y), s, state);
     scr_unclip(sc);
@@ -2245,19 +2266,28 @@ static void draw_help(Ui *u, int rows, int cols) {
         "Legend (uppercase + underline = active cooler)",
     };
     const int nl = (int)(sizeof(lines) / sizeof(lines[0]));
+    const bool overhaul = u->edit.algorithm == ALGORITHM_OVERHAUL;
+    const int tile_count = overhaul ? OV_AIR + 1 : TILE_AIR + 1;
     const int w = cols < 92 ? cols - 2 : 90;
-    const int h = nl + 2 + (TILE_AIR + 3) / 3;
+    const int h = nl + 2 + (tile_count + 2) / 3;
     const int x = (cols - w) / 2, y = rows > h + 2 ? (rows - h) / 2 : 0;
     scr_unclip(s);
     scr_fill(s, x, y, w, h < rows ? h : rows, ST_NORMAL);
     scr_box(s, x, y, w, h < rows ? h : rows, "Help (any key closes)", ST_BOLD);
     scr_clip(s, x + 1, y + 1, w - 2, h - 2);
-    for (int i = 0; i < nl; ++i) scr_text(s, x + 2, y + 1 + i, lines[i], (i == 0 || i == 8 || i == 10 || i == 13 || i == 16) ? ST_HEAD : ST_NORMAL);
+    for (int i = 0; i < nl; ++i) {
+        const char *line = overhaul && i == nl - 1 ?
+            "Legend (Overhaul tile abbreviations and colors)" : lines[i];
+        scr_text(s, x + 2, y + 1 + i, line,
+            (i == 0 || i == 8 || i == 10 || i == 13 || i == 16 || i == nl - 1) ? ST_HEAD : ST_NORMAL);
+    }
     const int colw = (w - 4) / 3;
-    for (int t = 0; t <= TILE_AIR; ++t) {
+    for (int t = 0; t < tile_count; ++t) {
         const int cx = x + 2 + (t % 3) * colw, cy = y + 1 + nl + t / 3;
-        scr_text(s, cx, cy, preview_codes[t], tile_style(t));
-        scr_printf(s, cx + 3, cy, ST_NORMAL, "%.*s", colw - 4, preview_names[t]);
+        const char *code = overhaul ? overhaul_tile_code(t) : preview_codes[t];
+        const char *name = overhaul ? overhaul_tile_display_name(t) : preview_names[t];
+        scr_text(s, cx, cy, code, overhaul ? overhaul_tile_style(t) : tile_style(t));
+        scr_printf(s, cx + 3, cy, ST_NORMAL, "%.*s", colw - 4, name);
     }
     scr_unclip(s);
 }
