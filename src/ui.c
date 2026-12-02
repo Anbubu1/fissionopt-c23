@@ -100,10 +100,10 @@ static int write_settings_preferences(FILE *stream, const void *data) {
     const Settings *s = data;
     if (s->algorithm == ALGORITHM_OVERHAUL) {
         if (fprintf(stream,
-                "; FissionOpt Overhaul UI preferences.\\n\\n[core]\\n"
-                "algorithm = overhaul\\nsize_x = %d\\nsize_y = %d\\nsize_z = %d\\n"
-                "sym_x = %s\\nsym_y = %s\\nsym_z = %s\\n\\n"
-                "[overhaul]\\ngoal = %s\\ncontrollable = %s\\nfuel_count = %d\\n",
+                "; FissionOpt Overhaul UI preferences.\n\n[core]\n"
+                "algorithm = overhaul\nsize_x = %d\nsize_y = %d\nsize_z = %d\n"
+                "sym_x = %s\nsym_y = %s\nsym_z = %s\n\n"
+                "[overhaul]\ngoal = %s\ncontrollable = %s\nfuel_count = %d\n",
                 s->size_x, s->size_y, s->size_z,
                 s->sym_x ? "true" : "false", s->sym_y ? "true" : "false", s->sym_z ? "true" : "false",
                 s->goal == GOAL_BREEDER ? "fuel-use" : s->goal == GOAL_EFFICIENCY ? "efficiency" :
@@ -112,17 +112,17 @@ static int write_settings_preferences(FILE *stream, const void *data) {
             return -1;
         for (int fuel = 0; fuel < s->overhaul_fuel_count; ++fuel) {
             const OverhaulFuel *f = &s->overhaul_fuels[fuel];
-            if (fprintf(stream, "fuel_%d_efficiency = %.17g\\nfuel_%d_limit = %d\\n"
-                    "fuel_%d_criticality = %d\\nfuel_%d_heat = %d\\nfuel_%d_self_priming = %s\\n",
+            if (fprintf(stream, "fuel_%d_efficiency = %.17g\nfuel_%d_limit = %d\n"
+                    "fuel_%d_criticality = %d\nfuel_%d_heat = %d\nfuel_%d_self_priming = %s\n",
                     fuel, f->efficiency, fuel, f->limit, fuel, f->criticality, fuel, f->heat,
                     fuel, f->self_priming ? "true" : "false") < 0) return -1;
         }
-        if (fprintf(stream, "source_cf252_limit = %d\\nsource_po_be_limit = %d\\n"
-                "source_ra_be_limit = %d\\n\\n[overhaul_limits]\\n",
+        if (fprintf(stream, "source_cf252_limit = %d\nsource_po_be_limit = %d\n"
+                "source_ra_be_limit = %d\n\n[overhaul_limits]\n",
                 s->overhaul_source_limit[0], s->overhaul_source_limit[1], s->overhaul_source_limit[2]) < 0)
             return -1;
         for (int tile = 0; tile < OV_AIR; ++tile)
-            if (fprintf(stream, "%s = %d\\n", overhaul_tile_name(tile), s->limit[tile]) < 0) return -1;
+            if (fprintf(stream, "%s = %d\n", overhaul_tile_name(tile), s->limit[tile]) < 0) return -1;
         return ferror(stream) ? -1 : 0;
     }
     static const char *const goals[] = {"power", "breeder", "efficiency"};
@@ -888,8 +888,8 @@ static Style tile_style(int tile) {
 }
 
 typedef enum { RUN_IDLE, RUN_RUNNING, RUN_PAUSED, RUN_DONE } RunState;
-typedef enum { R_SECTION, R_ACTION, R_BOOL, R_INT, R_DOUBLE, R_U64, R_ENUM, R_FUEL, R_COOL } RowKind;
-typedef enum { A_NONE, A_RUN, A_STOP, A_SAVE, A_QUIT } Action;
+typedef enum { R_SECTION, R_ACTION, R_BOOL, R_INT, R_DOUBLE, R_U64, R_ENUM, R_FUEL, R_COOL, R_OV_FUEL_PRESET } RowKind;
+typedef enum { A_NONE, A_RUN, A_STOP, A_SAVE, A_QUIT, A_ADD_FUEL, A_REMOVE_FUEL } Action;
 enum { S_CONTROL, S_CORE, S_SEARCH, S_HEUR, S_COOL, S_LIMITS, S_COUNT };
 enum { TGT_SETTINGS, TGT_RUN };
 
@@ -944,11 +944,105 @@ typedef struct {
     char msg[192];
     bool msg_err;
     double msg_until;
+    size_t overhaul_preset_index;
 } Ui;
 
 static const char *const goal_labels[] = {"power", "breeder", "efficiency"};
 static const char *const overhaul_goal_labels[] = {"output", "breeding", "efficiency", "irradiation"};
 static const char *const heur_labels[] = {"mlp", "sa", "mga", "tabu"};
+typedef struct {
+    const char *name;
+    double efficiency;
+    int heat, criticality;
+    bool self_priming;
+} OverhaulFuelPreset;
+
+/* Presets mirror the OX, NI and ZA values in the original Overhaul web UI. */
+static const OverhaulFuelPreset overhaul_fuel_presets[] = {
+    {"[OX]TBU", 1.25, 40, 234, false},
+    {"[OX]LEU-233", 1.10, 216, 78, false},
+    {"[OX]HEU-233", 1.15, 648, 39, false},
+    {"[OX]LEU-235", 1.00, 120, 102, false},
+    {"[OX]HEU-235", 1.05, 360, 51, false},
+    {"[OX]LEN-236", 1.10, 292, 70, false},
+    {"[OX]HEN-236", 1.15, 876, 35, false},
+    {"[OX]LEP-239", 1.20, 126, 99, false},
+    {"[OX]HEP-239", 1.25, 378, 49, false},
+    {"[OX]LEP-241", 1.25, 182, 84, false},
+    {"[OX]HEP-241", 1.30, 546, 42, false},
+    {"[OX]MOX-239", 1.05, 132, 94, false},
+    {"[OX]MOX-241", 1.15, 192, 80, false},
+    {"[OX]LEA-242", 1.35, 390, 65, false},
+    {"[OX]HEA-242", 1.40, 1170, 32, false},
+    {"[OX]LECm-243", 1.45, 384, 66, false},
+    {"[OX]HECm-243", 1.50, 1152, 33, false},
+    {"[OX]LECm-245", 1.50, 238, 75, false},
+    {"[OX]HECm-245", 1.55, 714, 37, false},
+    {"[OX]LECm-247", 1.55, 268, 72, false},
+    {"[OX]HECm-247", 1.60, 804, 36, false},
+    {"[OX]LEB-248", 1.65, 266, 73, false},
+    {"[OX]HEB-248", 1.70, 798, 36, false},
+    {"[OX]LECf-249", 1.75, 540, 60, true},
+    {"[OX]HECf-249", 1.80, 1620, 30, true},
+    {"[OX]LECf-251", 1.80, 288, 71, true},
+    {"[OX]HECf-251", 1.85, 864, 35, true},
+    {"[NI]TBU", 1.25, 32, 293, false},
+    {"[NI]LEU-233", 1.10, 172, 98, false},
+    {"[NI]HEU-233", 1.15, 516, 49, false},
+    {"[NI]LEU-235", 1.00, 96, 128, false},
+    {"[NI]HEU-235", 1.05, 288, 64, false},
+    {"[NI]LEN-236", 1.10, 234, 88, false},
+    {"[NI]HEN-236", 1.15, 702, 44, false},
+    {"[NI]LEP-239", 1.20, 100, 124, false},
+    {"[NI]HEP-239", 1.25, 300, 62, false},
+    {"[NI]LEP-241", 1.25, 146, 105, false},
+    {"[NI]HEP-241", 1.30, 438, 52, false},
+    {"[NI]MNI-239", 1.05, 106, 118, false},
+    {"[NI]MNI-241", 1.15, 154, 100, false},
+    {"[NI]LEA-242", 1.35, 312, 81, false},
+    {"[NI]HEA-242", 1.40, 936, 40, false},
+    {"[NI]LECm-243", 1.45, 308, 83, false},
+    {"[NI]HECm-243", 1.50, 924, 41, false},
+    {"[NI]LECm-245", 1.50, 190, 94, false},
+    {"[NI]HECm-245", 1.55, 570, 47, false},
+    {"[NI]LECm-247", 1.55, 214, 90, false},
+    {"[NI]HECm-247", 1.60, 642, 45, false},
+    {"[NI]LEB-248", 1.65, 212, 91, false},
+    {"[NI]HEB-248", 1.70, 636, 45, false},
+    {"[NI]LECf-249", 1.75, 432, 75, true},
+    {"[NI]HECf-249", 1.80, 1296, 37, true},
+    {"[NI]LECf-251", 1.80, 230, 89, true},
+    {"[NI]HECf-251", 1.85, 690, 44, true},
+    {"[ZA]TBU", 1.25, 50, 199, false},
+    {"[ZA]LEU-233", 1.10, 270, 66, false},
+    {"[ZA]HEU-233", 1.15, 810, 33, false},
+    {"[ZA]LEU-235", 1.00, 150, 87, false},
+    {"[ZA]HEU-235", 1.05, 450, 43, false},
+    {"[ZA]LEN-236", 1.10, 366, 60, false},
+    {"[ZA]HEN-236", 1.15, 1098, 30, false},
+    {"[ZA]LEP-239", 1.20, 158, 84, false},
+    {"[ZA]HEP-239", 1.25, 474, 42, false},
+    {"[ZA]LEP-241", 1.25, 228, 71, false},
+    {"[ZA]HEP-241", 1.30, 684, 35, false},
+    {"[ZA]MZA-239", 1.05, 166, 80, false},
+    {"[ZA]MZA-241", 1.15, 240, 68, false},
+    {"[ZA]LEA-242", 1.35, 488, 55, false},
+    {"[ZA]HEA-242", 1.40, 1464, 27, false},
+    {"[ZA]LECm-243", 1.45, 480, 56, false},
+    {"[ZA]HECm-243", 1.50, 1440, 28, false},
+    {"[ZA]LECm-245", 1.50, 298, 64, false},
+    {"[ZA]HECm-245", 1.55, 894, 32, false},
+    {"[ZA]LECm-247", 1.55, 336, 61, false},
+    {"[ZA]HECm-247", 1.60, 1008, 30, false},
+    {"[ZA]LEB-248", 1.65, 332, 62, false},
+    {"[ZA]HEB-248", 1.70, 996, 31, false},
+    {"[ZA]LECf-249", 1.75, 676, 51, true},
+    {"[ZA]HECf-249", 1.80, 2028, 25, true},
+    {"[ZA]LECf-251", 1.80, 360, 60, true},
+    {"[ZA]HECf-251", 1.85, 1080, 30, true}
+};
+#define OVERHAUL_FUEL_PRESET_COUNT (sizeof(overhaul_fuel_presets) / sizeof(overhaul_fuel_presets[0]))
+
 #define HB(h) (1U << (unsigned)(h))
 
 static void set_msg(Ui *u, bool err, const char *fmt, ...) {
@@ -1003,10 +1097,15 @@ static void build_rows(Ui *u) {
         u->rows[u->row_n - 1].labels = overhaul_goal_labels;
         u->rows[u->row_n - 1].label_count = 4;
         add_field(u, S_CORE, "Controllable", R_BOOL, TGT_SETTINGS, SO(overhaul_controllable), 0, 1, 1, 0, "Require a design that can be turned off.");
-        add_field(u, S_CORE, "Fuel count", R_INT, TGT_SETTINGS, SO(overhaul_fuel_count), 1, FISSION_MAX_OVERHAUL_FUELS, 1, 0, "Number of configured Overhaul fuels; fuel 0 is editable below.");
-        for (int fuel = 0; fuel < FISSION_MAX_OVERHAUL_FUELS; ++fuel) {
+        add_action(u, "Add custom fuel", A_ADD_FUEL, "Append a fuel with default values, then edit its properties below.");
+        add_field(u, S_CORE, "Fuel preset", R_OV_FUEL_PRESET, TGT_SETTINGS, 0, 0, 0, 0, 0,
+            "Left/Right browses the OX, NI and ZA presets; Enter adds the selected preset as a new fuel.");
+        for (int fuel = 0; fuel < u->edit.overhaul_fuel_count; ++fuel) {
             char label[32];
             const size_t base = SO(overhaul_fuels) + (size_t)fuel * sizeof(OverhaulFuel);
+            (void)snprintf(label, sizeof(label), "Remove fuel %d", fuel);
+            add_action(u, label, A_REMOVE_FUEL, "Remove this fuel and shift later fuel definitions down one slot.");
+            u->rows[u->row_n - 1].offset = (size_t)fuel;
             (void)snprintf(label, sizeof(label), "Fuel %d efficiency", fuel);
             add_field(u, S_CORE, label, R_DOUBLE, TGT_SETTINGS, base + offsetof(OverhaulFuel, efficiency), 0.001, 1000, 0, 0, "Fuel efficiency multiplier (1.25 = 125%).");
             (void)snprintf(label, sizeof(label), "Fuel %d limit", fuel);
@@ -1092,6 +1191,86 @@ static void build_rows(Ui *u) {
     }
 #undef SO
 #undef RO
+}
+
+static void build_vis(Ui *u);
+static bool run_active(const Ui *u);
+
+static void rebuild_rows_for_fuel(Ui *u, int fuel_index) {
+    u->row_n = 0;
+    build_rows(u);
+    u->expanded[S_CORE] = true;
+    u->scroll = 0;
+    u->sel = 1;
+    if (u->edit.algorithm == ALGORITHM_OVERHAUL) {
+        for (size_t i = 0; i < u->row_n; ++i) {
+            const Row *row = &u->rows[i];
+            if (row->kind == R_ACTION && row->action == A_REMOVE_FUEL &&
+                row->offset == (size_t)fuel_index) {
+                u->sel = i;
+                break;
+            }
+        }
+    }
+    build_vis(u);
+    u->dirty = true;
+}
+
+static OverhaulFuel default_overhaul_fuel(void) {
+    return (OverhaulFuel){
+        .efficiency = 1.25, .limit = -1, .criticality = 234, .heat = 40,
+        .self_priming = false
+    };
+}
+
+static void add_overhaul_fuel(Ui *u, const OverhaulFuel *fuel, const char *preset_name) {
+    if (run_active(u)) {
+        set_msg(u, true, "Stop the active run before changing Overhaul fuels.");
+        return;
+    }
+    if (u->edit.algorithm != ALGORITHM_OVERHAUL) return;
+    const int count = u->edit.overhaul_fuel_count;
+    if (count >= FISSION_MAX_OVERHAUL_FUELS) {
+        set_msg(u, true, "The Overhaul engine supports at most %d fuels.", FISSION_MAX_OVERHAUL_FUELS);
+        return;
+    }
+    const OverhaulFuel value = fuel ? *fuel : default_overhaul_fuel();
+    u->edit.overhaul_fuels[count] = value;
+    u->edit_default.overhaul_fuels[count] = value;
+    u->edit.overhaul_fuel_count = count + 1;
+    u->edit_default.overhaul_fuel_count = count + 1;
+    rebuild_rows_for_fuel(u, count);
+    if (preset_name && preset_name[0])
+        set_msg(u, false, "Added preset %s as fuel %d.", preset_name, count);
+    else
+        set_msg(u, false, "Added fuel %d with default values.", count);
+}
+
+static void remove_overhaul_fuel(Ui *u, size_t fuel_index) {
+    if (run_active(u)) {
+        set_msg(u, true, "Stop the active run before changing Overhaul fuels.");
+        return;
+    }
+    const int count = u->edit.overhaul_fuel_count;
+    if (fuel_index >= (size_t)count) return;
+    if (count <= 1) {
+        set_msg(u, true, "At least one Overhaul fuel must remain configured.");
+        return;
+    }
+    const size_t remaining = (size_t)count - fuel_index - 1U;
+    if (remaining) {
+        memmove(&u->edit.overhaul_fuels[fuel_index], &u->edit.overhaul_fuels[fuel_index + 1U],
+            remaining * sizeof(OverhaulFuel));
+        memmove(&u->edit_default.overhaul_fuels[fuel_index], &u->edit_default.overhaul_fuels[fuel_index + 1U],
+            remaining * sizeof(OverhaulFuel));
+    }
+    memset(&u->edit.overhaul_fuels[count - 1], 0, sizeof(OverhaulFuel));
+    memset(&u->edit_default.overhaul_fuels[count - 1], 0, sizeof(OverhaulFuel));
+    u->edit.overhaul_fuel_count = count - 1;
+    u->edit_default.overhaul_fuel_count = count - 1;
+    const int selected = fuel_index < (size_t)(count - 1) ? (int)fuel_index : count - 2;
+    rebuild_rows_for_fuel(u, selected);
+    set_msg(u, false, "Removed fuel %zu.", fuel_index);
 }
 
 static void build_vis(Ui *u) {
@@ -1222,6 +1401,14 @@ static void row_value_text(Ui *u, const Row *r, char *buf, size_t n) {
             (void)snprintf(buf, n, "< %s >", i < 0 ? "custom" : cooling_preset_at((size_t)i, nullptr));
             break;
         }
+        case R_OV_FUEL_PRESET: {
+            const OverhaulFuelPreset *preset = &overhaul_fuel_presets[
+                u->overhaul_preset_index % OVERHAUL_FUEL_PRESET_COUNT];
+            (void)snprintf(buf, n, "< %s %.0f%% H%d N%d%s >",
+                preset->name, preset->efficiency * 100.0, preset->heat,
+                preset->criticality, preset->self_priming ? " SP" : "");
+            break;
+        }
         default: buf[0] = '\0';
     }
 }
@@ -1263,6 +1450,10 @@ static void row_adjust(Ui *u, const Row *r, int dir, int mult) {
             break;
         }
         case R_COOL: apply_cool(&u->edit, cycle_index(cool_index(&u->edit), (int)cooling_preset_count(), dir)); break;
+        case R_OV_FUEL_PRESET:
+            u->overhaul_preset_index = (size_t)cycle_index((int)u->overhaul_preset_index,
+                (int)OVERHAUL_FUEL_PRESET_COUNT, dir * mult);
+            break;
         default: break;
     }
     u->dirty = true;
@@ -1330,6 +1521,8 @@ static void row_reset(Ui *u, const Row *r) {
     if (r->kind == R_FUEL) {
         u->edit.fuel_base_power = u->edit_default.fuel_base_power;
         u->edit.fuel_base_heat = u->edit_default.fuel_base_heat;
+    } else if (r->kind == R_OV_FUEL_PRESET) {
+        u->overhaul_preset_index = 0;
     } else if (r->kind == R_COOL) {
         memcpy(u->edit.cooling_rates, u->edit_default.cooling_rates, sizeof(u->edit.cooling_rates));
     } else if (r->kind != R_SECTION && r->kind != R_ACTION) {
@@ -1348,6 +1541,8 @@ static void reset_all_options(Ui *u) {
     }
     u->edit = u->all_default;
     u->edit_default = u->all_default;
+    u->overhaul_preset_index = 0;
+    rebuild_rows_for_fuel(u, 0);
     u->run = u->all_run_default;
     u->run_default = u->all_run_default;
     u->editing = false;
@@ -1594,7 +1789,12 @@ static void run_slice(Ui *u) {
 
 static void draw_row(Ui *u, const Row *r, int x, int y, int w, bool sel) {
     Screen *s = &u->scr;
-    const bool dim = row_locked(u, r) || (r->relevant && !(r->relevant & HB(u->run.heuristic)));
+    const bool fuel_action_unavailable = r->kind == R_ACTION &&
+        ((run_active(u) && (r->action == A_ADD_FUEL || r->action == A_REMOVE_FUEL)) ||
+         (r->action == A_ADD_FUEL && u->edit.overhaul_fuel_count >= FISSION_MAX_OVERHAUL_FUELS) ||
+         (r->action == A_REMOVE_FUEL && u->edit.overhaul_fuel_count <= 1));
+    const bool dim = row_locked(u, r) || fuel_action_unavailable ||
+        (r->relevant && !(r->relevant & HB(u->run.heuristic)));
     Style base = dim ? ST_DIM : ST_NORMAL;
     if (sel) base.attr |= ATTR_REV;
     scr_fill(s, x, y, w, 1, base);
@@ -1927,6 +2127,9 @@ static void draw_help(Ui *u, int rows, int cols) {
         "View",
         "  PgUp / PgDn or [ ] layer pages     v switch settings / preview (narrow)",
         "  Locked options unlock after Stop. Timeout and RSS cap stay editable.",
+        "Overhaul fuel setup",
+        "  Add custom fuel, or browse Fuel preset with Left/Right and press Enter to add it.",
+        "  Each configured fuel has a Remove fuel action; at least one fuel must remain.",
         "Legend (uppercase + underline = active cooler)",
     };
     const int nl = (int)(sizeof(lines) / sizeof(lines[0]));
@@ -1937,7 +2140,7 @@ static void draw_help(Ui *u, int rows, int cols) {
     scr_fill(s, x, y, w, h < rows ? h : rows, ST_NORMAL);
     scr_box(s, x, y, w, h < rows ? h : rows, "Help (any key closes)", ST_BOLD);
     scr_clip(s, x + 1, y + 1, w - 2, h - 2);
-    for (int i = 0; i < nl; ++i) scr_text(s, x + 2, y + 1 + i, lines[i], (i == 0 || i == 7 || i == 10 || i == 13) ? ST_HEAD : ST_NORMAL);
+    for (int i = 0; i < nl; ++i) scr_text(s, x + 2, y + 1 + i, lines[i], (i == 0 || i == 8 || i == 10 || i == 13 || i == 16) ? ST_HEAD : ST_NORMAL);
     const int colw = (w - 4) / 3;
     for (int t = 0; t <= TILE_AIR; ++t) {
         const int cx = x + 2 + (t % 3) * colw, cy = y + 1 + nl + t / 3;
@@ -2063,7 +2266,24 @@ static void row_activate(Ui *u) {
             else if (r->action == A_STOP) action_stop(u);
             else if (r->action == A_SAVE) action_save_json(u);
             else if (r->action == A_QUIT) action_quit(u);
+            else if (r->action == A_ADD_FUEL) add_overhaul_fuel(u, nullptr, nullptr);
+            else if (r->action == A_REMOVE_FUEL) remove_overhaul_fuel(u, r->offset);
             break;
+        case R_OV_FUEL_PRESET: {
+            if (row_locked(u, r)) {
+                set_msg(u, true, "Stop the active run before changing Overhaul fuels.");
+                break;
+            }
+            const OverhaulFuelPreset *preset = &overhaul_fuel_presets[
+                u->overhaul_preset_index % OVERHAUL_FUEL_PRESET_COUNT];
+            const OverhaulFuel fuel = {
+                .efficiency = preset->efficiency, .limit = -1,
+                .criticality = preset->criticality, .heat = preset->heat,
+                .self_priming = preset->self_priming
+            };
+            add_overhaul_fuel(u, &fuel, preset->name);
+            break;
+        }
         case R_BOOL: case R_ENUM: row_adjust(u, r, 1, 1); break;
         default:
             if (row_locked(u, r)) {
