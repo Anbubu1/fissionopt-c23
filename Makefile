@@ -29,7 +29,7 @@ CFLAGS   += -std=c23 -MMD -MP -g $(OPT)
 WARN     := -Wall -Wextra -Wpedantic -Wconversion -Wshadow
 LDLIBS   += -lm -ldl
 
-APP_SOURCES := main fission gpu opt net config checkpoint ui
+APP_SOURCES := main fission overhaul gpu opt net config checkpoint ui
 OBJECTS     := $(APP_SOURCES:%=$(BUILD_DIR)/%.o) $(BUILD_DIR)/ini.o
 
 .PHONY: all clean deps check-deps install windows windows-binary benchmark

@@ -20,6 +20,8 @@ typedef struct {
     const char *fuel_type;
     const char *cooling_preset;
     Heuristic heuristic;
+    Algorithm algorithm;
+    bool algorithm_set;
     bool heuristic_set;
     bool fuel_type_set;
     bool cooling_preset_set;
@@ -44,12 +46,12 @@ static void signal_handler(int signo) {
 
 static void print_help(FILE *stream) {
     (void)fputs(
-        "FissionOpt - pre-overhaul NuclearCraft fission reactor optimizer\n\n"
+        "FissionOpt - NuclearCraft fission reactor optimizer\n\n"
         "Usage: fissionopt --ini PATH [OPTIONS]\n"
         "       fissionopt --continue PATH [OPTIONS]\n\n"
         "Options:\n"
         "  -h, --help [OPTION]      Show this help, or brief help for OPTION.\n"
-        "      --ini PATH           Load algorithm settings from an INI file.\n"
+        "      --ini PATH           Load reactor and optimizer settings from an INI file.\n"
         "      --ini-template       Print a commented INI template and exit.\n"
         "      --continue PATH      Resume an optimizer checkpoint. Settings are\n"
         "                            restored from the checkpoint; --ini is not used.\n"
@@ -60,6 +62,7 @@ static void print_help(FILE *stream) {
         "      --oom N              Stop when process RSS reaches N MiB at the next\n"
         "                            completed optimizer step; save state and emit the\n"
         "                            best design. N is a finite positive float.\n"
+        "      --algorithm NAME     Select pre-overhaul or overhaul (default: pre-overhaul).\n"
         "      --heuristic NAME     Select mlp (default), sa, mga, or tabu\n"
         "                            (short-term-memory Tabu Search).\n"
         "                            available only for deprecated legacy compatibility.\n"
@@ -97,7 +100,7 @@ static bool print_option_help(FILE *stream, const char *option) {
     if (!strcmp(option, "-h") || !strcmp(option, "--help") || !strcmp(option, "help")) {
         (void)fputs("-h, --help [OPTION]\nShow the complete option list, or briefly describe one valid option when OPTION is supplied.\n", stream);
     } else if (!strcmp(option, "--ini") || !strcmp(option, "ini")) {
-        (void)fputs("--ini PATH\nRead pre-overhaul optimizer settings from PATH. The INI file contains [core], [limits], and [cooling] sections.\n", stream);
+        (void)fputs("--ini PATH\nRead reactor and optimizer settings from PATH. The INI file can configure either ruleset.\n", stream);
     } else if (!strcmp(option, "--ini-template") || !strcmp(option, "ini-template")) {
         (void)fputs("--ini-template\nPrint a complete, commented example INI configuration to stdout and exit.\n", stream);
     } else if (!strcmp(option, "--continue") || !strcmp(option, "continue")) {
@@ -108,6 +111,8 @@ static bool print_option_help(FILE *stream, const char *option) {
         (void)fputs("--timeout N\nStop after N seconds when the current optimizer step has completed. N must be finite and greater than zero.\n", stream);
     } else if (!strcmp(option, "--oom") || !strcmp(option, "oom")) {
         (void)fputs("--oom N\nStop when resident set size reaches N MiB, checked after each completed optimizer step. N must be finite and greater than zero.\n", stream);
+    } else if (!strcmp(option, "--algorithm") || !strcmp(option, "algorithm")) {
+        (void)fputs("--algorithm pre-overhaul|overhaul\nSelect the reactor ruleset. Defaults to pre-overhaul.\n", stream);
     } else if (!strcmp(option, "--heuristic") || !strcmp(option, "heuristic")) {
         (void)fputs("--heuristic NAME\nSelect mlp, sa, mga (memetic genetic algorithm), or tabu (short-term-memory Tabu Search). Defaults to mlp for new runs; a checkpoint restores its saved heuristic.\n", stream);
     } else if (!strcmp(option, "--seed") || !strcmp(option, "seed")) {
@@ -208,7 +213,7 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
         }
         if (!strcmp(arg, "--ini") || !strcmp(arg, "--continue") || !strcmp(arg, "--state") ||
             !strcmp(arg, "--timeout") || !strcmp(arg, "--oom") ||
-            !strcmp(arg, "--heuristic") || !strcmp(arg, "--fuel-type") ||
+            !strcmp(arg, "--heuristic") || !strcmp(arg, "--algorithm") || !strcmp(arg, "--fuel-type") ||
             !strcmp(arg, "--preset") || !strcmp(arg, "--seed")) {
             if (i + 1 >= argc) {
                 (void)fprintf(stderr, "error: %s requires a parameter\n", arg);
@@ -232,6 +237,15 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
                 if (options->state_explicit) { (void)fputs("error: --state specified more than once\n", stderr); return -1; }
                 options->state_path = value;
                 options->state_explicit = true;
+            } else if (!strcmp(arg, "--algorithm")) {
+                Settings temp;
+                settings_defaults(&temp);
+                if (options->algorithm_set || settings_set_algorithm(&temp, value, nullptr, 0U)) {
+                    (void)fputs("error: --algorithm expects pre-overhaul or overhaul and may only be specified once\n", stderr);
+                    return -1;
+                }
+                options->algorithm = temp.algorithm;
+                options->algorithm_set = true;
             } else if (!strcmp(arg, "--heuristic")) {
                 if (options->heuristic_set || !parse_heuristic(value, &options->heuristic)) {
                     (void)fprintf(stderr, "error: --heuristic expects mlp, sa, mga, or tabu (and may only be specified once); valid heuristics: mlp, sa, mga, tabu\n");
@@ -279,7 +293,7 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
     }
     if (options->ini_template) {
         if (options->ui || options->ini_path || options->continue_path || options->state_explicit || options->timeout_set ||
-            options->oom_set || options->heuristic_set || options->fuel_type_set ||
+            options->oom_set || options->heuristic_set || options->algorithm_set || options->fuel_type_set ||
             options->cooling_preset_set || options->seed_set || options->gpu_set) {
             (void)fputs("error: --ini-template cannot be combined with other options\n", stderr);
             return -1;
@@ -287,6 +301,10 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
         return 1;
     }
     if (options->ui) {
+        if (options->algorithm_set && options->algorithm == ALGORITHM_OVERHAUL) {
+            (void)fputs("error: --ui does not support the Overhaul ruleset; use --ini with --algorithm overhaul\n", stderr);
+            return -1;
+        }
         if (options->ini_path && options->continue_path) {
             (void)fputs("error: specify at most one of --ini PATH or --continue PATH with --ui\n", stderr);
             return -1;
@@ -396,27 +414,56 @@ static bool stderr_supports_color(void) {
 }
 
 
-static int print_preview_code(int tile) {
-    if (!preview_use_color)
-        return fprintf(stderr, "%s", preview_codes[tile]);
-
-
-    return fprintf(stderr, "\x1b[38;2;%u;%u;%um%s\x1b[0m",
-        (unsigned)preview_rgb[tile][0],
-        (unsigned)preview_rgb[tile][1],
-        (unsigned)preview_rgb[tile][2],
-        preview_codes[tile]);
+static const char *preview_code_for(const Settings *s, int tile, char code[3]) {
+    if (s->algorithm == ALGORITHM_PRE_OVERHAUL) return preview_codes[tile];
+    if (tile == OV_AIR) return "..";
+    if (tile >= OV_CELL_BASE) {
+        const int fuel = (tile - OV_CELL_BASE) / 4;
+        const int source = (tile - OV_CELL_BASE) % 4;
+        static const char source_codes[] = "0ABC";
+        code[0] = (char)('0' + fuel % 10);
+        code[1] = source_codes[source];
+        code[2] = '\0';
+        return code;
+    }
+    static const char *const codes[OV_AIR] = {
+        "Wt", "Fe", "Rs", "Qz", "Ob", "Nb", "Gs", "Lp", "Au", "Pm",
+        "Sl", "Es", "Pu", "Dm", "Em", "Cu", "Sn", "Pb", "B ", "Li",
+        "Mg", "Mn", "Al", "Ag", "Fl", "Vi", "Cb", "As", "N ", "He",
+        "Ed", "Cr", "M1", "M2", "M3", "R1", "R2", "Sh", "Ir", "Cn"
+    };
+    return tile >= 0 && tile < OV_AIR ? codes[tile] : "??";
 }
 
+static const char *preview_name_for(const Settings *s, int tile) {
+    return s->algorithm == ALGORITHM_OVERHAUL ? overhaul_tile_name(tile) : preview_names[tile];
+}
+
+static int print_preview_code(const Settings *s, int tile) {
+    char code[3] = {0};
+    const char *value = preview_code_for(s, tile, code);
+    if (!preview_use_color) return fprintf(stderr, "%s", value);
+    if (s->algorithm == ALGORITHM_PRE_OVERHAUL) {
+        return fprintf(stderr, "\\x1b[38;2;%u;%u;%um%s\\x1b[0m",
+            (unsigned)preview_rgb[tile][0], (unsigned)preview_rgb[tile][1],
+            (unsigned)preview_rgb[tile][2], value);
+    }
+    const unsigned r = (unsigned)((tile * 67 + 53) % 220 + 25);
+    const unsigned g = (unsigned)((tile * 43 + 91) % 220 + 25);
+    const unsigned b = (unsigned)((tile * 29 + 131) % 220 + 25);
+    return fprintf(stderr, "\\x1b[38;2;%u;%u;%um%s\\x1b[0m", r, g, b, value);
+}
 
 static int emit_best_preview(const Opt *opt, const Settings *s) {
-    size_t counts[TILE_AIR + 1] = {0};
+    size_t counts[TILE_STORAGE_COUNT] = {0};
+    const int tile_end = settings_overhaul_tile_end(s);
+    const int air = settings_tile_air(s);
 
     for (int x = 0; x < s->size_x; ++x) {
         for (int y = 0; y < s->size_y; ++y) {
             for (int z = 0; z < s->size_z; ++z) {
                 const int tile = opt->best.state[state_index(s, x, y, z)];
-                if (tile < 0 || tile > TILE_AIR) return -1;
+                if (tile < 0 || tile >= tile_end) return -1;
                 ++counts[tile];
             }
         }
@@ -434,7 +481,7 @@ static int emit_best_preview(const Opt *opt, const Settings *s) {
             if (fputs("  ", stderr) == EOF) return -1;
             for (int z = 0; z < s->size_z; ++z) {
                 const int tile = opt->best.state[state_index(s, x, y, z)];
-                if (print_preview_code(tile) < 0) return -1;
+                if (print_preview_code(s, tile) < 0) return -1;
                 if (z + 1 < s->size_z && fputc(' ', stderr) == EOF) return -1;
             }
             if (fputc('\n', stderr) == EOF) return -1;
@@ -443,12 +490,10 @@ static int emit_best_preview(const Opt *opt, const Settings *s) {
     }
 
     if (fputs("Legend (two-character code; count in the interior)\n", stderr) == EOF) return -1;
-    for (int tile = 0; tile <= TILE_AIR; ++tile) {
-        if (tile != TILE_AIR && counts[tile] == 0U) continue;
-        if (fputs("  ", stderr) == EOF ||
-            print_preview_code(tile) < 0 ||
-            fprintf(stderr, "  %-24s ×%zu\n",
-                preview_names[tile], counts[tile]) < 0) return -1;
+    for (int tile = 0; tile < tile_end; ++tile) {
+        if (tile != air && counts[tile] == 0U) continue;
+        if (fputs("  ", stderr) == EOF || print_preview_code(s, tile) < 0 ||
+            fprintf(stderr, "  %-24s ×%zu\n", preview_name_for(s, tile), counts[tile]) < 0) return -1;
     }
     return fflush(stderr) ? -1 : 0;
 }
@@ -505,18 +550,37 @@ static int finish_run(Opt *opt, const Settings *settings, const char *state_path
     }
 
     const Evaluation *eval = &opt->best.value;
-    (void)fprintf(stderr, "\nalgorithm: pre-overhaul\nheuristic: %s\nseed: %" PRIu64 "\nsteps: %"PRIu64"\nevaluations: %"PRIu64"\nepisode: %d\nstage: %d\niteration: %d\ndimensions [X rows, Y layers, Z columns]: [%d, %d, %d]\nfuel: [%.10g, %.10g]\nmetrics:\n - power: %.10g\n - heat: %.10g\n - cooling: %.10g\n - net_heat: %.10g\n - duty_cycle: %.10g%%\n - average_power: %.10g\n - average_breeding: %.10g\n - efficiency: %.10g%%\n",
-            heuristic_name(opt->heuristic), opt->seed, opt->total_steps, opt->total_evaluations,
-            opt->n_episode, opt->n_stage, opt->n_iteration,
-            settings->size_x, settings->size_y, settings->size_z,
+    if (settings->algorithm == ALGORITHM_OVERHAUL) {
+        (void)fprintf(stderr,
+            "\nalgorithm: %s\nheuristic: %s\nseed: %" PRIu64 "\nsteps: %" PRIu64 "\nevaluations: %" PRIu64
+            "\nepisode: %d\nstage: %d\niteration: %d\ndimensions [X rows, Y layers, Z columns]: [%d, %d, %d]\n"
+            "metrics:\n - output: %.10g\n - raw_output: %.10g\n - heat: %.10g\n - cooling: %.10g\n"
+            " - positive_net_heat: %d\n - active_cells: %d\n - efficiency: %.10g%%\n"
+            " - irradiator_flux: %d\n - total_raw_flux: %d\n - max_cell_flux: %d\n"
+            " - functional_blocks: %d\n - density: %.10g\n - sparsity_penalty: %.10g\n",
+            algorithm_name(settings->algorithm), heuristic_name(opt->heuristic), opt->seed,
+            opt->total_steps, opt->total_evaluations, opt->n_episode, opt->n_stage, opt->n_iteration,
+            settings->size_x, settings->size_y, settings->size_z, eval->power, eval->raw_output,
+            eval->heat, eval->cooling, eval->total_positive_net_heat, eval->n_active_cells,
+            eval->efficiency * 100.0, eval->irradiator_flux, eval->total_raw_flux,
+            eval->max_cell_flux, eval->n_functional_blocks, eval->density, eval->sparsity_penalty);
+    } else {
+        (void)fprintf(stderr, "\nalgorithm: %s\nheuristic: %s\nseed: %" PRIu64 "\nsteps: %"PRIu64"\nevaluations: %"PRIu64"\nepisode: %d\nstage: %d\niteration: %d\ndimensions [X rows, Y layers, Z columns]: [%d, %d, %d]\nfuel: [%.10g, %.10g]\nmetrics:\n - power: %.10g\n - heat: %.10g\n - cooling: %.10g\n - net_heat: %.10g\n - duty_cycle: %.10g%%\n - average_power: %.10g\n - average_breeding: %.10g\n - efficiency: %.10g%%\n",
+            algorithm_name(settings->algorithm), heuristic_name(opt->heuristic), opt->seed, opt->total_steps, opt->total_evaluations,
+            opt->n_episode, opt->n_stage, opt->n_iteration, settings->size_x, settings->size_y, settings->size_z,
             settings->fuel_base_power, settings->fuel_base_heat, eval->power, eval->heat, eval->cooling,
             eval->net_heat, eval->duty_cycle * 100, eval->avg_power, eval->avg_breed, eval->efficiency * 100.0);
+    }
 
     opt_destroy(opt);
     return exit_status;
 }
 
 static int run_ui(const CliOptions *cli) {
+    if (cli->algorithm_set && cli->algorithm == ALGORITHM_OVERHAUL) {
+        (void)fputs("error: the terminal UI does not support the Overhaul ruleset\n", stderr);
+        return 2;
+    }
     if (!ui_terminal_ok()) {
         (void)fputs("error: --ui requires an interactive terminal on stdin and stdout (TERM must not be 'dumb')\n", stderr);
         return 2;
@@ -550,6 +614,11 @@ static int run_ui(const CliOptions *cli) {
             (void)fprintf(stderr, "error: %s\n", error);
             return 1;
         }
+        if (cli->algorithm_set && cli->algorithm != settings.algorithm) {
+            (void)fprintf(stderr, "error: checkpoint uses algorithm '%s'; resume it with the same --algorithm\n", algorithm_name(settings.algorithm));
+            opt_destroy(&opt);
+            return 2;
+        }
         if (cli->heuristic_set && cli->heuristic != opt.heuristic) {
             (void)fprintf(stderr, "error: checkpoint uses heuristic '%s'; resume it without --heuristic or select the same heuristic\n",
                 heuristic_name(opt.heuristic));
@@ -561,10 +630,15 @@ static int run_ui(const CliOptions *cli) {
         loaded = true;
     } else {
         if (cli->ini_path) {
-            if (load_ini_file(cli->ini_path, &settings, error, sizeof(error))) {
+            if (load_ini_file_for_algorithm(cli->ini_path, &settings, cli->algorithm_set,
+                    cli->algorithm, error, sizeof(error))) {
                 (void)fprintf(stderr, "error: %s\n", error);
                 return 2;
             }
+        }
+        if (settings.algorithm != ALGORITHM_PRE_OVERHAUL) {
+            (void)fputs("error: the terminal UI supports only pre-overhaul\n", stderr);
+            return 2;
         }
         if (settings_set_cooling_preset(&settings, cli->cooling_preset, error, sizeof(error))) {
             (void)fprintf(stderr, "error: %s\n", error);
@@ -609,6 +683,11 @@ int main(int argc, char **argv) {
             (void)fprintf(stderr, "error: %s\n", error);
             return 1;
         }
+        if (cli.algorithm_set && cli.algorithm != settings.algorithm) {
+            (void)fprintf(stderr, "error: checkpoint uses algorithm '%s'; resume it with the same --algorithm\n", algorithm_name(settings.algorithm));
+            opt_destroy(&opt);
+            return 2;
+        }
         if (cli.heuristic_set && cli.heuristic != opt.heuristic) {
             (void)fprintf(stderr, "error: checkpoint uses heuristic '%s'; resume it without --heuristic or select the same heuristic\n",
                 heuristic_name(opt.heuristic));
@@ -616,8 +695,17 @@ int main(int argc, char **argv) {
             return 2;
         }
     } else {
-        if (load_ini_file(cli.ini_path, &settings, error, sizeof(error))) {
+        if (load_ini_file_for_algorithm(cli.ini_path, &settings, cli.algorithm_set,
+                cli.algorithm, error, sizeof(error))) {
             (void)fprintf(stderr, "error: %s\n", error);
+            return 2;
+        }
+        if (settings_validate(&settings, error, sizeof(error))) {
+            (void)fprintf(stderr, "error: %s\n", error);
+            return 2;
+        }
+        if (settings.algorithm == ALGORITHM_OVERHAUL && (cli.fuel_type_set || cli.cooling_preset_set)) {
+            (void)fputs("error: --fuel-type and --preset apply only to pre-overhaul; configure Overhaul fuels in [overhaul]\n", stderr);
             return 2;
         }
         if (settings_set_cooling_preset(&settings, cli.cooling_preset, error, sizeof(error))) {
@@ -652,11 +740,10 @@ int main(int argc, char **argv) {
     int exit_status = 0;
     double last_loss = NAN;
 
-    (void)fprintf(stderr, "fissionopt: %s, heuristic=%s, seed=%" PRIu64 ", %dx%dx%d, neural-net=%s, gpu=%s, fuel=[%.10g, %.10g], checkpoint=%s\n",
-        cli.continue_path ? "resumed" : "started", heuristic_name(opt.heuristic), opt.seed,
+    (void)fprintf(stderr, "fissionopt: %s, algorithm=%s, heuristic=%s, seed=%" PRIu64 ", %dx%dx%d, neural-net=%s, gpu=%s, checkpoint=%s\n",
+        cli.continue_path ? "resumed" : "started", algorithm_name(settings.algorithm), heuristic_name(opt.heuristic), opt.seed,
         settings.size_x, settings.size_y, settings.size_z,
-        opt.net ? "enabled" : "disabled", evaluator_gpu_enabled(&opt.evaluator) ? "OpenCL" : "off",
-        settings.fuel_base_power, settings.fuel_base_heat, cli.state_path);
+        opt.net ? "enabled" : "disabled", evaluator_gpu_enabled(&opt.evaluator) ? "OpenCL" : "off", cli.state_path);
 
     if (stop_signal == SIGINT) stop_reason = "SIGINT";
     else if (stop_signal == SIGTERM) stop_reason = "SIGTERM";

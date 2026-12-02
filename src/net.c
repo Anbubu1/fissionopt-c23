@@ -20,7 +20,7 @@ struct Net {
     int n_features;
     int n_coefficients;
     int map_size;
-    int tile_map[TILE_AIR + 1];
+    int tile_map[TILE_STORAGE_COUNT];
     NetLayout layout;
     double *coefficients;
     double *moment1;
@@ -121,13 +121,26 @@ static double net_backward(const Net *net, const double *x, double target, doubl
 }
 
 static int build_feature_map(Net *net, const Settings *settings) {
-    int expected[TILE_AIR + 1];
-    for (int i = 0; i <= TILE_AIR; ++i) expected[i] = -1;
+    int expected[TILE_STORAGE_COUNT];
+    for (int i = 0; i < TILE_STORAGE_COUNT; ++i) expected[i] = -1;
+    const int air = settings_tile_air(settings);
     int map_size = 0;
-    for (int i = 0; i < TILE_COUNT; ++i) {
-        if (settings->limit[i] != 0) expected[i] = map_size++;
+    if (settings->algorithm == ALGORITHM_OVERHAUL) {
+        for (int i = 0; i < OV_AIR; ++i)
+            if (settings->limit[i] != 0) expected[i] = map_size++;
+        for (int fuel = 0; fuel < settings->overhaul_fuel_count; ++fuel) {
+            if (settings->overhaul_fuels[fuel].limit == 0) continue;
+            const int variants = settings->overhaul_fuels[fuel].self_priming ? 1 : 4;
+            for (int source = 0; source < variants; ++source) {
+                if (source && settings->overhaul_source_limit[source - 1] == 0) continue;
+                expected[OV_CELL_BASE + fuel * 4 + source] = map_size++;
+            }
+        }
+    } else {
+        for (int i = 0; i < TILE_COUNT; ++i)
+            if (settings->limit[i] != 0) expected[i] = map_size++;
     }
-    expected[TILE_AIR] = map_size++;
+    expected[air] = map_size++;
     const int n_features = map_size * 2 - 1 + 5 + FISSION_NET_SPATIAL_FEATURES;
     if (n_features <= 0 || n_features != net->n_features) return -1;
 
@@ -166,7 +179,8 @@ static int make_features(const Net *net, const Sample *sample, const Settings *s
     const size_t volume = (size_t)settings->size_x * (size_t)settings->size_y * (size_t)settings->size_z;
     for (size_t i = 0; i < volume; ++i) {
         const int tile = sample->state[i];
-        if (tile < 0 || tile > TILE_AIR || net->tile_map[tile] < 0) return -1;
+        const int tile_end = settings_overhaul_tile_end(settings);
+        if (tile < 0 || tile >= tile_end || net->tile_map[tile] < 0) return -1;
         features[net->tile_map[tile]] += 1.0;
 
         const int z = (int)(i % (size_t)settings->size_z);
@@ -186,10 +200,17 @@ static int make_features(const Net *net, const Sample *sample, const Settings *s
         const size_t shell = radius < (1.0 / 3.0) ? 0U :
             (radius < (2.0 / 3.0) ? 1U : 2U);
         size_t family = SIZE_MAX;
-        if (tile == TILE_CELL) family = 0U;
-        else if (tile == TILE_MODERATOR) family = 1U;
-        else if (tile >= 0 && tile < TILE_ACTIVE_BASE) family = 2U;
-        else if (tile >= TILE_ACTIVE_BASE && tile < TILE_CELL) family = 3U;
+        if (settings->algorithm == ALGORITHM_OVERHAUL) {
+            if (tile >= OV_CELL_BASE) family = 0U;
+            else if (tile >= OV_MODERATOR_0 && tile <= OV_MODERATOR_2) family = 1U;
+            else if (tile >= 0 && tile < OV_MODERATOR_0) family = 2U;
+            else if (tile >= OV_REFLECTOR_0 && tile < OV_AIR) family = 3U;
+        } else {
+            if (tile == TILE_CELL) family = 0U;
+            else if (tile == TILE_MODERATOR) family = 1U;
+            else if (tile >= 0 && tile < TILE_ACTIVE_BASE) family = 2U;
+            else if (tile >= TILE_ACTIVE_BASE && tile < TILE_CELL) family = 3U;
+        }
         if (family != SIZE_MAX) {
             const size_t spatial_offset = (size_t)(net->map_size * 2 - 1 + 5);
             features[spatial_offset + shell * 4U + family] += 1.0;
@@ -198,15 +219,24 @@ static int make_features(const Net *net, const Sample *sample, const Settings *s
     for (size_t i = 0; i < sample->value.invalid_count; ++i) {
         const Coord c = sample->value.invalid_tiles[i];
         const int tile = sample->state[state_index(settings, c.x, c.y, c.z)];
-        if (tile >= 0 && tile < TILE_AIR && net->tile_map[tile] >= 0) {
+        if (tile >= 0 && tile < settings_tile_air(settings) && net->tile_map[tile] >= 0) {
             features[net->map_size + net->tile_map[tile]] += 1.0;
         }
     }
     const size_t stats = (size_t)(net->map_size * 2 - 1);
 
-    features[stats + 0U] = sample->value.power_mult;
-    features[stats + 1U] = sample->value.heat_mult;
-    features[stats + 2U] = sample->value.cooling / settings->fuel_base_heat;
+    features[stats + 0U] = settings->algorithm == ALGORITHM_OVERHAUL
+        ? sample->value.power : sample->value.power_mult;
+    features[stats + 1U] = settings->algorithm == ALGORITHM_OVERHAUL
+        ? sample->value.heat : sample->value.heat_mult;
+    double heat_scale = settings->fuel_base_heat;
+    if (settings->algorithm == ALGORITHM_OVERHAUL) {
+        heat_scale = HUGE_VAL;
+        for (int i = 0; i < settings->overhaul_fuel_count; ++i)
+            if ((double)settings->overhaul_fuels[i].heat < heat_scale) heat_scale = (double)settings->overhaul_fuels[i].heat;
+        if (!isfinite(heat_scale) || heat_scale <= 0.0) heat_scale = 1.0;
+    }
+    features[stats + 2U] = sample->value.cooling / heat_scale;
     for (size_t i = 0U; i < stats + 3U; ++i) features[i] /= (double)volume;
     features[stats + 3U] = sample->value.duty_cycle;
     features[stats + 4U] = sample->value.efficiency;
@@ -401,7 +431,7 @@ int net_load(FILE *stream, Net **out, int n_features) {
     if (!stream || !out) return -1;
     *out = nullptr;
     int stored_features = 0, stored_coefficients = 0, stored_map_size = 0;
-    int tile_map[TILE_AIR + 1];
+    int tile_map[TILE_STORAGE_COUNT];
     double m_corrector = 0.0, r_corrector = 0.0;
     uint64_t training_steps = 0U, pool_count = 0U, trajectory_length = 0U, write_position = 0U;
     if (read_block(stream, &stored_features, sizeof(stored_features), 1U) ||
@@ -415,7 +445,7 @@ int net_load(FILE *stream, Net **out, int n_features) {
         read_block(stream, &trajectory_length, sizeof(trajectory_length), 1U) ||
         read_block(stream, &write_position, sizeof(write_position), 1U)) return -1;
     if ((n_features > 0 && stored_features != n_features) || stored_features <= 0 ||
-        stored_coefficients <= 0 || stored_map_size <= 0 || stored_map_size > TILE_AIR + 1 ||
+        stored_coefficients <= 0 || stored_map_size <= 0 || stored_map_size > TILE_STORAGE_COUNT ||
         stored_features != stored_map_size * 2 - 1 + 5 + FISSION_NET_SPATIAL_FEATURES ||
         pool_count > FISSION_N_POOL || trajectory_length > pool_count ||
         write_position >= FISSION_N_POOL ||

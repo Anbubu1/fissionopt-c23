@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CHECKPOINT_VERSION 10U
+#define CHECKPOINT_VERSION 11U
 
 static const unsigned char checkpoint_magic[8] = {'F','I','S','S','I','O','N','\0'};
 
@@ -143,13 +143,19 @@ int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, 
          write_exact(f, opt->tabu_until, opt->tabu_capacity * sizeof(*opt->tabu_until))))
         status = -1;
     if (!status && (write_exact(f, opt->parent.limit, sizeof(opt->parent.limit)) ||
+        write_exact(f, opt->parent.fuel_limit, sizeof(opt->parent.fuel_limit)) ||
+        write_exact(f, opt->parent.source_limit, sizeof(opt->parent.source_limit)) ||
         write_exact(f, opt->parent.state, volume * sizeof(*opt->parent.state)) ||
         write_exact(f, opt->best.limit, sizeof(opt->best.limit)) ||
+        write_exact(f, opt->best.fuel_limit, sizeof(opt->best.fuel_limit)) ||
+        write_exact(f, opt->best.source_limit, sizeof(opt->best.source_limit)) ||
         write_exact(f, opt->best.state, volume * sizeof(*opt->best.state)) ||
         write_exact(f, &best_metrics, sizeof(best_metrics)))) status = -1;
     if (!status) {
         for (size_t i = 0; i < opt->population_count; ++i) {
             if (write_exact(f, opt->population[i].limit, sizeof(opt->population[i].limit)) ||
+                write_exact(f, opt->population[i].fuel_limit, sizeof(opt->population[i].fuel_limit)) ||
+                write_exact(f, opt->population[i].source_limit, sizeof(opt->population[i].source_limit)) ||
                 write_exact(f, opt->population[i].state, volume * sizeof(*opt->population[i].state))) {
                 status = -1;
                 break;
@@ -172,25 +178,44 @@ int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, 
 
 
 static bool sample_limits_match(const Sample *sample, const Settings *settings, size_t volume) {
-    int64_t expected[TILE_COUNT];
-
-    for (int tile = 0; tile < TILE_COUNT; ++tile)
-        expected[tile] = settings->limit[tile];
-
+    int64_t expected[TILE_STORAGE_COUNT];
+    int64_t expected_fuel[FISSION_MAX_OVERHAUL_FUELS];
+    int64_t expected_source[FISSION_OVERHAUL_SOURCE_TYPES];
+    memcpy(expected, settings->limit, sizeof(expected));
+    for (int i = 0; i < FISSION_MAX_OVERHAUL_FUELS; ++i)
+        expected_fuel[i] = i < settings->overhaul_fuel_count ? settings->overhaul_fuels[i].limit : -1;
+    for (int i = 0; i < FISSION_OVERHAUL_SOURCE_TYPES; ++i)
+        expected_source[i] = settings->overhaul_source_limit[i];
+    const int air = settings_tile_air(settings);
+    const int tile_end = settings_overhaul_tile_end(settings);
     for (size_t i = 0; i < volume; ++i) {
         const int tile = sample->state[i];
-
-        if (tile == TILE_AIR) continue;
-
-        if (tile < 0 || tile >= TILE_COUNT) return false;
-        --expected[tile];
+        if (tile == air) continue;
+        if (tile < 0 || tile >= tile_end) return false;
+        if (settings->algorithm == ALGORITHM_PRE_OVERHAUL || tile < OV_AIR) {
+            --expected[tile];
+        } else {
+            const int fuel = (tile - OV_CELL_BASE) / 4;
+            const int source = (tile - OV_CELL_BASE) % 4;
+            if (fuel < 0 || fuel >= settings->overhaul_fuel_count ||
+                (settings->overhaul_fuels[fuel].self_priming && source != 0)) return false;
+            --expected_fuel[fuel];
+            if (source) --expected_source[source - 1];
+        }
     }
-
-    for (int tile = 0; tile < TILE_COUNT; ++tile) {
+    const int limit_count = settings->algorithm == ALGORITHM_OVERHAUL ? OV_AIR : TILE_COUNT;
+    for (int tile = 0; tile < limit_count; ++tile) {
         if (expected[tile] < INT32_MIN || expected[tile] > INT32_MAX ||
             sample->limit[tile] != (int)expected[tile]) return false;
     }
-
+    if (settings->algorithm == ALGORITHM_OVERHAUL) {
+        for (int i = 0; i < FISSION_MAX_OVERHAUL_FUELS; ++i)
+            if (expected_fuel[i] < INT32_MIN || expected_fuel[i] > INT32_MAX ||
+                sample->fuel_limit[i] != (int)expected_fuel[i]) return false;
+        for (int i = 0; i < FISSION_OVERHAUL_SOURCE_TYPES; ++i)
+            if (expected_source[i] < INT32_MIN || expected_source[i] > INT32_MAX ||
+                sample->source_limit[i] != (int)expected_source[i]) return false;
+    }
     return true;
 }
 
@@ -286,7 +311,7 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
             goto done;
         }
         for (size_t i = 0; i < opt->tabu_capacity; ++i) {
-            if (opt->tabu_tile[i] < 0 || opt->tabu_tile[i] > TILE_AIR) {
+            if (opt->tabu_tile[i] < 0 || opt->tabu_tile[i] >= settings_overhaul_tile_end(settings)) {
                 if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' contains an invalid tabu tile", path);
                 opt_destroy(opt);
                 goto done;
@@ -327,8 +352,12 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
     }
     const size_t volume = (size_t)settings->size_x * (size_t)settings->size_y * (size_t)settings->size_z;
     if (read_exact(f, opt->parent.limit, sizeof(opt->parent.limit)) ||
+        read_exact(f, opt->parent.fuel_limit, sizeof(opt->parent.fuel_limit)) ||
+        read_exact(f, opt->parent.source_limit, sizeof(opt->parent.source_limit)) ||
         read_exact(f, opt->parent.state, volume * sizeof(*opt->parent.state)) ||
         read_exact(f, opt->best.limit, sizeof(opt->best.limit)) ||
+        read_exact(f, opt->best.fuel_limit, sizeof(opt->best.fuel_limit)) ||
+        read_exact(f, opt->best.source_limit, sizeof(opt->best.source_limit)) ||
         read_exact(f, opt->best.state, volume * sizeof(*opt->best.state)) ||
         read_exact(f, &best_metrics, sizeof(best_metrics))) {
         if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' is truncated", path);
@@ -336,8 +365,8 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         goto done;
     }
     for (size_t i = 0; i < volume; ++i) {
-        if (opt->parent.state[i] < 0 || opt->parent.state[i] > TILE_AIR ||
-            opt->best.state[i] < 0 || opt->best.state[i] > TILE_AIR) {
+        if (opt->parent.state[i] < 0 || opt->parent.state[i] >= settings_overhaul_tile_end(settings) ||
+            opt->best.state[i] < 0 || opt->best.state[i] >= settings_overhaul_tile_end(settings)) {
             if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' contains an invalid tile ID", path);
             opt_destroy(opt);
             goto done;
@@ -355,13 +384,15 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
     }
     for (size_t i = 0; i < opt->population_count; ++i) {
         if (read_exact(f, opt->population[i].limit, sizeof(opt->population[i].limit)) ||
+            read_exact(f, opt->population[i].fuel_limit, sizeof(opt->population[i].fuel_limit)) ||
+            read_exact(f, opt->population[i].source_limit, sizeof(opt->population[i].source_limit)) ||
             read_exact(f, opt->population[i].state, volume * sizeof(*opt->population[i].state))) {
             if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' has a truncated MGA population", path);
             opt_destroy(opt);
             goto done;
         }
         for (size_t j = 0; j < volume; ++j) {
-            if (opt->population[i].state[j] < 0 || opt->population[i].state[j] > TILE_AIR) {
+            if (opt->population[i].state[j] < 0 || opt->population[i].state[j] >= settings_overhaul_tile_end(settings)) {
                 if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' contains an invalid MGA tile ID", path);
                 opt_destroy(opt);
                 goto done;

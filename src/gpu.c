@@ -486,6 +486,10 @@ static cl_kernel create_kernel(struct GpuBackend *backend, const char *name,
 }
 
 int evaluator_gpu_init(Evaluator *evaluator, char *error, size_t error_size) {
+    if (evaluator && evaluator->settings && evaluator->settings->algorithm == ALGORITHM_OVERHAUL) {
+        if (error && error_size) (void)snprintf(error, error_size, "OpenCL evaluation is not implemented for the NuclearCraft Overhaul ruleset");
+        return -1;
+    }
     if (!evaluator) {
         set_error(error, error_size, "invalid evaluator");
         return -1;

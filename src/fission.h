@@ -15,6 +15,28 @@ enum {
     TILE_COUNT = TILE_AIR
 };
 
+enum {
+    OV_WATER, OV_IRON, OV_REDSTONE, OV_QUARTZ, OV_OBSIDIAN, OV_NETHER_BRICK,
+    OV_GLOWSTONE, OV_LAPIS, OV_GOLD, OV_PRISMARINE, OV_SEA_LANTERN,
+    OV_END_STONE, OV_PURPUR, OV_DIAMOND, OV_EMERALD, OV_COPPER,
+    OV_TIN, OV_LEAD, OV_BORON, OV_LITHIUM, OV_MAGNESIUM, OV_MANGANESE,
+    OV_ALUMINUM, OV_SILVER, OV_FLUORITE, OV_VILLIAUMITE, OV_COBALT,
+    OV_ARSENIC, OV_NIOBIUM, OV_HELIUM, OV_ENDERIUM, OV_CHROMIUM,
+    OV_MODERATOR_0, OV_MODERATOR_1, OV_MODERATOR_2,
+    OV_REFLECTOR_0, OV_REFLECTOR_1,
+    OV_SHIELD, OV_IRRADIATOR, OV_CONDUCTOR, OV_AIR, OV_CELL_BASE
+};
+
+#define FISSION_MAX_OVERHAUL_FUELS 16
+#define FISSION_MAX_OVERHAUL_CELL_TYPES (FISSION_MAX_OVERHAUL_FUELS * 4)
+#define TILE_STORAGE_COUNT (OV_CELL_BASE + FISSION_MAX_OVERHAUL_CELL_TYPES)
+#define FISSION_OVERHAUL_SOURCE_TYPES 3
+
+typedef enum {
+    ALGORITHM_PRE_OVERHAUL = 0,
+    ALGORITHM_OVERHAUL = 1
+} Algorithm;
+
 typedef enum {
     HEURISTIC_MLP = 0,
     HEURISTIC_SA = 1,
@@ -25,7 +47,8 @@ typedef enum {
 enum {
     GOAL_POWER = 0,
     GOAL_BREEDER = 1,
-    GOAL_EFFICIENCY = 2
+    GOAL_EFFICIENCY = 2,
+    GOAL_IRRADIATION = 3
 };
 
 #define FISSION_NEUTRON_REACH 4
@@ -49,9 +72,22 @@ typedef struct {
 } Coord;
 
 typedef struct {
+    double efficiency;
+    int limit;
+    int criticality;
+    int heat;
+    bool self_priming;
+} OverhaulFuel;
+
+typedef struct {
     int size_x, size_y, size_z;
     double fuel_base_power, fuel_base_heat;
-    int limit[TILE_COUNT];
+    Algorithm algorithm;
+    int limit[TILE_STORAGE_COUNT];
+    OverhaulFuel overhaul_fuels[FISSION_MAX_OVERHAUL_FUELS];
+    int overhaul_fuel_count;
+    int overhaul_source_limit[FISSION_OVERHAUL_SOURCE_TYPES];
+    bool overhaul_controllable;
     double cooling_rates[TILE_CELL];
     bool ensure_active_cooler_accessible;
     bool ensure_heat_neutral;
@@ -73,11 +109,16 @@ typedef struct {
     double power_mult, heat_mult, cooling;
     int breed;
     double heat, net_heat, duty_cycle, avg_mult, power, avg_power, avg_breed, efficiency;
+    double raw_output, raw_efficiency, density, sparsity_penalty;
+    int n_functional_blocks, total_positive_net_heat, irradiator_flux;
+    int n_active_cells, active_cells_with_shield, total_raw_flux, max_cell_flux;
 } Evaluation;
 
 typedef struct {
     int *state;
-    int limit[TILE_COUNT];
+    int limit[TILE_STORAGE_COUNT];
+    int fuel_limit[FISSION_MAX_OVERHAUL_FUELS];
+    int source_limit[FISSION_OVERHAUL_SOURCE_TYPES];
     Evaluation value;
 } Sample;
 
@@ -129,6 +170,7 @@ typedef struct {
     CoolerAccessibilityStats accessibility_stats;
     const int *state;
     const Settings *settings;
+    void *overhaul;
 } Evaluator;
 
 typedef struct Net Net;
@@ -178,6 +220,9 @@ uint32_t pcg32_bounded(Pcg32 *rng, uint32_t bound);
 double pcg32_unit(Pcg32 *rng);
 
 void settings_defaults(Settings *settings);
+int settings_set_algorithm(Settings *settings, const char *algorithm, char *error, size_t error_size);
+int settings_overhaul_tile_end(const Settings *settings);
+int settings_tile_air(const Settings *settings);
 int settings_validate(const Settings *settings, char *error, size_t error_size);
 
 size_t state_index(const Settings *settings, int x, int y, int z);
@@ -208,6 +253,10 @@ const char *heuristic_name(Heuristic heuristic);
 void opt_destroy(Opt *opt);
 int opt_step(Opt *opt, double *loss_out);
 const char *tile_name(int tile);
+const char *overhaul_tile_name(int tile);
+const char *algorithm_name(Algorithm algorithm);
+int overhaul_evaluate(Evaluator *evaluator, const int *state, Evaluation *result);
+void overhaul_destroy(Evaluator *evaluator);
 
 int net_create(Net **out, int n_features, Pcg32 *rng);
 int net_configure_map(Net *net, const Settings *settings);
@@ -223,6 +272,9 @@ int net_save(FILE *stream, const Net *net);
 int net_load(FILE *stream, Net **out, int n_features);
 
 int load_ini_file(const char *path, Settings *settings, char *error, size_t error_size);
+int load_ini_file_for_algorithm(const char *path, Settings *settings,
+    bool algorithm_override_set, Algorithm algorithm_override,
+    char *error, size_t error_size);
 int settings_set_fuel_type(Settings *settings, const char *fuel_type, char *error, size_t error_size);
 int settings_set_cooling_preset(Settings *settings, const char *preset, char *error, size_t error_size);
 size_t fuel_preset_count(void);

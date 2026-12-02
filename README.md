@@ -1,6 +1,6 @@
-# FissionOpt (pre-overhaul CLI)
+# FissionOpt
 
-FissionOpt searches for reactor layouts for the **pre-overhaul NuclearCraft** ruleset. This is a C23 command-line rewrite of the original `Fission` implementation; the separate NuclearCraft: Overhauled optimizer and the web frontend are not included.
+FissionOpt is a C23 command-line reactor optimizer with two selectable NuclearCraft fission rulesets: **pre-overhaul** (the default) and **NuclearCraft: Overhauled**. The original `Fission` implementation remains the pre-overhaul evaluator; the Overhaul rules are implemented as a separate CPU evaluator with their own fuel, neutron-flux, heat-sink, irradiation, and cluster mechanics.
 
 ## Dependencies
 
@@ -35,6 +35,7 @@ To run the generated executable on Windows, copy `fissionopt.exe` and your INI f
 
 ```sh
 fissionopt --ini reactor.ini --timeout 3600
+fissionopt --ini reactor.ini --algorithm overhaul --timeout 3600
 fissionopt --ini reactor.ini --oom 1024 --state run.state
 fissionopt --continue run.state --timeout 600
 fissionopt --ini-template > reactor.ini
@@ -44,17 +45,63 @@ fissionopt --help
 fissionopt --help --timeout
 ```
 
+`--algorithm pre-overhaul|overhaul` selects the reactor ruleset for a new run; it defaults to `pre-overhaul` and overrides the `algorithm` key in `[core]`. The selected algorithm is stored in checkpoints, and a resumed run rejects an explicitly supplied algorithm that differs from the checkpoint.
+
 The optimizer runs until interrupted or until a configured stop condition is reached. Progress, diagnostics, a readable layer-by-layer preview of the best reactor (including its two-character block-code legend), and the final metrics summary go to stderr. At a stop boundary, FissionOpt writes a checkpoint. The 3-D interior follows Minecraft's coordinate convention: **X is the row axis, Y is vertical (height/layers), and Z is the column axis**. The preview prints one Y layer at a time, with X as rows and Z as columns; the outer casing is not included because the optimizer stores the interior layout. SIGINT and SIGTERM only set a signal flag; the checkpoint is written by the main loop after the current optimizer step has completed.
 
 The checkpoint contains the configuration, current and best samples, optimizer counters and penalties, the PRNG state and shuffled coordinate permutation, and (when enabled) the neural network's coefficients, Adam accumulators, trajectory ring, replay features, and target values. The binary format is versioned but is intended to be resumed by a compatible build of FissionOpt on the same architecture and ABI.
 
-The MLP replay pool holds up to one million feature vectors. At the maximum 82 features per vector, its feature storage alone can reach about 626 MiB, before target values and network/workspace allocations. The feature vector includes block and invalid-block histograms, evaluator statistics, and coarse spatial counts for fuel cells, moderators, normal coolers, and active coolers. Setting `[neural_net] use_neural_net = false` avoids this pool and the network. `--oom` checks resident memory after each optimizer step; it is a soft cap, not an allocator-level limit.
+The MLP replay pool holds up to one million feature vectors. For pre-overhaul, the maximum 82 features per vector means feature storage alone can reach about 626 MiB. Overhaul can use up to 226 features per vector (about 1.68 GiB of feature storage), before target values and network/workspace allocations. Features contain block and invalid-block histograms, evaluator statistics, and coarse spatial block-family counts. Setting `[neural_net] use_neural_net = false` avoids the replay pool and network. `--oom` checks resident memory after each optimizer step; it is a soft cap, not an allocator-level limit.
 
 `--timeout N` and `--oom N` are checked after each complete optimizer step. OOM is based on the process resident set size (RSS), read from `/proc/self/statm` on Linux. It is a graceful soft cap: one indivisible optimizer step can temporarily take the process beyond the configured threshold before the next check.
 
+## NuclearCraft: Overhauled ruleset
+
+Select Overhaul with `--algorithm overhaul` or `algorithm = overhaul` in `[core]`. The command-line option takes precedence over the INI setting. Pre-overhaul remains the default. The Overhaul evaluator uses the original Overhaul tile set and rules: fuel-specific efficiency, heat, criticality and self-priming; CF-252 / Po-Be / Ra-Be source variants; moderator and reflector neutron paths; shielding and irradiation flux; all 32 heat-sink activation recipes; connected heat clusters; casing-connected output; cooling penalties; and the functional-block sparsity multiplier.
+
+Fuel definitions are configured in `[overhaul]`. Fuel indices start at zero, and `fuel_count` selects how many definitions are active. The default TBU definition is 1.25 efficiency, 234 criticality, 40 heat, and not self-priming. Non-self-priming fuels have the normal cell plus three source variants; self-priming fuels use only the normal cell. Fuel and source caps are independent. Example:
+
+```ini
+[core]
+algorithm = overhaul
+size_x = 7
+size_y = 7
+size_z = 7
+; Keep the legacy core goal valid; the Overhaul objective is set below.
+goal = power
+
+[overhaul]
+fuel_count = 1
+fuel_0_efficiency = 1.25
+fuel_0_limit = -1
+fuel_0_criticality = 234
+fuel_0_heat = 40
+fuel_0_self_priming = false
+source_cf252_limit = -1
+source_po_be_limit = 0
+source_ra_be_limit = 0
+controllable = false
+goal = output
+
+[overhaul_limits]
+water = -1
+moderator_1 = -1
+moderator_2 = -1
+moderator_3 = -1
+reflector_1 = -1
+reflector_2 = -1
+shield = -1
+irradiator = -1
+conductor = -1
+```
+
+Supported Overhaul objectives are `output`, `fuel-use`, `efficiency`, and `irradiation`. Set `controllable = true` to enforce the shield-on inactive-cell constraint. `[overhaul_limits]` accepts per-block counts for all heat sinks, moderators, reflectors, shields, irradiators, and conductors; `-1` is unlimited and `0` prohibits a block. `fuel_N_limit` and the three `source_*_limit` values limit fuel cells and source variants separately.
+
+The terminal UI, pre-overhaul `--fuel-type` presets, pre-overhaul `--preset` cooling-rate presets, and OpenCL evaluation do not implement Overhaul. The UI rejects the Overhaul algorithm; `--fuel-type` and `--preset` are rejected for Overhaul; and `--gpu` falls back to CPU evaluation with a warning. The Overhaul evaluator itself always runs on the CPU.
+
 ## Terminal UI
 
-`fissionopt --ui` opens a full-screen terminal interface modelled on the original FissionOpt web page: the same settings (core size, fuel, goal, symmetry, block limits, cooling rates) plus the search options of this build, next to a live preview of the best design found so far.
+`fissionopt --ui` opens a full-screen terminal interface for the pre-overhaul ruleset, modelled on the original FissionOpt web page: the same settings (core size, fuel, goal, symmetry, block limits, cooling rates) plus the search options of this build, next to a live preview of the best design found so far.
 
 - **Left panel, settings.** Move with Up/Down, change values with Left/Right (Shift+Left/Right changes by ×10), press Enter to type an exact value or toggle, and Backspace to reset an option to its starting value. Shift+Delete resets every option to the built-in UI defaults (stop an active run first). Tab / Shift+Tab jump between sections; Left/Right on a section header folds it. Fuel presets and cooling presets can be cycled or typed by name. Options that the selected heuristic ignores are dimmed. Invalid combinations are reported live at the bottom.
 - **Right panel, live preview.** Objective value, the web page's eight metrics (max power, heat, cooling, net heat, duty cycle, fuel use rate, efficiency, average power), step/evaluation counts and throughput, elapsed time, RSS, heuristic-specific status, a sparkline of the best objective (and of the training loss for MLP), block counts including casing, and the best layout drawn layer by layer in colour (X = rows, Y = height/layers, Z = columns; active coolers are uppercase and underlined). PgUp/PgDn page through Y layers when they do not fit.
@@ -106,7 +153,7 @@ Only one of `--ini` and `--continue` may be specified (with `--ui` both are opti
 
 All heuristics use mixed-density initial layouts with independently configurable cooler, fuel-cell, and moderator family weights. Infeasible configurations receive a normalized heat-violation penalty that increases with stagnation; feasible score ties prefer fewer inactive blocks and less excess cooling. MGA diversity is measured over every symmetry orbit and weighted by the number of physical blocks represented by each orbit. The four maintained heuristics use the same evaluator, objective, symmetry rules, tile limits, and feasibility constraints. Progress and final summaries report complete reactor evaluations as well as optimizer steps; use evaluation counts when comparing strategies because an MLP step can include neural-network training without evaluating another reactor.
 
-The selected heuristic and its search state are stored in checkpoints, including the MGA population, SA operator weights and acceptance controller, and Tabu Search memory. This update advances the checkpoint format to version 10; version 9 and earlier checkpoints must be regenerated rather than resumed with this build. A resumed run restores its saved heuristic, heuristic settings, and PRNG state; supplying `--heuristic` with `--continue` is allowed only when it matches the checkpoint. `--seed` applies only to new `--ini` runs and is rejected with `--continue`.
+The selected heuristic and its search state are stored in checkpoints, including the MGA population, SA operator weights and acceptance controller, and Tabu Search memory. This update advances the checkpoint format to version 11; version 10 and earlier checkpoints must be regenerated rather than resumed with this build. A resumed run restores its saved heuristic, heuristic settings, and PRNG state; supplying `--heuristic` with `--continue` is allowed only when it matches the checkpoint. `--seed` applies only to new `--ini` runs and is rejected with `--continue`.
 
 The `[heuristics]` defaults are: initialization occupancy 0.40–0.80, family weights 0.55/0.225/0.225 (coolers/fuel cells/moderators), MGA novelty weight 0.20, SA target acceptance 0.28 with 48 calibration proposals and a 256-proposal controller window, and Tabu with 8 candidates and tenure 7–19. These are tunable search parameters, not NuclearCraft ruleset or algorithm-version identifiers.
 

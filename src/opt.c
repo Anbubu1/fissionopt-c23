@@ -81,11 +81,47 @@ static int ensure_clean_batch_capacity(Opt *opt, size_t count) {
     return 0;
 }
 
+static double overhaul_min_heat(const Settings *s) {
+    double value = HUGE_VAL;
+    for (int i = 0; i < s->overhaul_fuel_count; ++i)
+        if ((double)s->overhaul_fuels[i].heat < value) value = (double)s->overhaul_fuels[i].heat;
+    return isfinite(value) && value > 0.0 ? value : 1.0;
+}
+
+static double overhaul_min_criticality(const Settings *s) {
+    double value = HUGE_VAL;
+    for (int i = 0; i < s->overhaul_fuel_count; ++i)
+        if ((double)s->overhaul_fuels[i].criticality < value) value = (double)s->overhaul_fuels[i].criticality;
+    return isfinite(value) && value > 0.0 ? value : 1.0;
+}
+
+static double overhaul_max_output(const Settings *s) {
+    double value = 0.0;
+    for (int i = 0; i < s->overhaul_fuel_count; ++i) {
+        const double output = (double)s->overhaul_fuels[i].heat * s->overhaul_fuels[i].efficiency;
+        if (output > value) value = output;
+    }
+    return value > 0.0 ? value : 1.0;
+}
+
 static bool feasible(const Opt *opt, const Evaluation *x) {
+    if (opt->settings->algorithm == ALGORITHM_OVERHAUL)
+        return x->total_positive_net_heat == 0 &&
+            (!opt->settings->overhaul_controllable || x->active_cells_with_shield == 0);
     return !opt->settings->ensure_heat_neutral || x->net_heat <= 0.0;
 }
 
 static double raw_fitness(const Opt *opt, const Evaluation *x) {
+    if (opt->settings->algorithm == ALGORITHM_OVERHAUL) {
+        switch (opt->settings->goal) {
+            case GOAL_BREEDER: return (double)x->n_active_cells;
+            case GOAL_EFFICIENCY: return x->efficiency;
+            case GOAL_IRRADIATION:
+                return (double)x->irradiator_flux / overhaul_min_criticality(opt->settings);
+            case GOAL_POWER:
+            default: return x->power / overhaul_max_output(opt->settings);
+        }
+    }
     switch (opt->settings->goal) {
         case GOAL_BREEDER: return x->avg_breed;
         case GOAL_EFFICIENCY:
@@ -97,6 +133,7 @@ static double raw_fitness(const Opt *opt, const Evaluation *x) {
 
 static double feasible_fitness(const Opt *opt, const Evaluation *value) {
     const double score = raw_fitness(opt, value);
+    if (opt->settings->algorithm == ALGORITHM_OVERHAUL) return score;
     const double scale = fmax(opt->settings->fuel_base_heat, value->heat);
     const double excess_cooling = fmax(0.0, -value->net_heat) / scale;
     const double waste = (double)value->invalid_count + excess_cooling;
@@ -110,6 +147,16 @@ static double current_fitness(Opt *opt, const Sample *x) {
         return 0.0;
     }
     if (opt->n_stage == -2) return 0.0;
+    if (opt->settings->algorithm == ALGORITHM_OVERHAUL) {
+        const double min_crit = overhaul_min_criticality(opt->settings);
+        double score = raw_fitness(opt, &x->value);
+        score += fmin((double)x->value.total_raw_flux, min_crit) / min_crit;
+        score += fmin((double)x->value.max_cell_flux, min_crit) / min_crit;
+        score -= (double)x->value.total_positive_net_heat / overhaul_min_heat(opt->settings) * opt->infeasibility_penalty;
+        if (opt->settings->overhaul_controllable)
+            score -= (double)x->value.active_cells_with_shield * opt->infeasibility_penalty;
+        return score;
+    }
     if (feasible(opt, &x->value)) return feasible_fitness(opt, &x->value);
     const double scale = fmax(opt->settings->fuel_base_heat, x->value.heat);
     return raw_fitness(opt, &x->value) -
@@ -148,8 +195,59 @@ static void shuffle_coords(Opt *opt) {
     }
 }
 
+static bool overhaul_cell_tile_valid(const Settings *s, int tile) {
+    if (tile < OV_CELL_BASE || tile >= settings_overhaul_tile_end(s)) return false;
+    const int fuel = (tile - OV_CELL_BASE) / 4;
+    const int source = (tile - OV_CELL_BASE) % 4;
+    return fuel >= 0 && fuel < s->overhaul_fuel_count &&
+        (!s->overhaul_fuels[fuel].self_priming || source == 0);
+}
+
+static bool overhaul_tile_allowed(const Settings *s, const Sample *sample, int tile, int n_sym) {
+    if (tile < OV_AIR) return sample->limit[tile] < 0 || sample->limit[tile] >= n_sym;
+    if (!overhaul_cell_tile_valid(s, tile)) return false;
+    const int fuel = (tile - OV_CELL_BASE) / 4;
+    const int source = (tile - OV_CELL_BASE) % 4;
+    if (sample->fuel_limit[fuel] >= 0 && sample->fuel_limit[fuel] < n_sym) return false;
+    if (source && sample->source_limit[source - 1] >= 0 && sample->source_limit[source - 1] < n_sym) return false;
+    return true;
+}
+
+static void overhaul_adjust_limit(const Settings *s, Sample *sample, int tile, int amount) {
+    if (tile < 0 || tile == OV_AIR) return;
+    if (tile < OV_AIR) {
+        sample->limit[tile] += amount;
+        return;
+    }
+    if (!overhaul_cell_tile_valid(s, tile)) return;
+    const int fuel = (tile - OV_CELL_BASE) / 4;
+    const int source = (tile - OV_CELL_BASE) % 4;
+    sample->fuel_limit[fuel] += amount;
+    if (source) sample->source_limit[source - 1] += amount;
+}
+
 static int choose_random_allowed_tile_except(Opt *opt, const Sample *sample, int n_sym,
         bool include_air, int excluded_tile) {
+    const Settings *s = opt->settings;
+    if (s->algorithm == ALGORITHM_OVERHAUL) {
+        int choices[TILE_STORAGE_COUNT + 1];
+        int count = 0;
+        const int air = settings_tile_air(s);
+        if (include_air && excluded_tile != air) choices[count++] = air;
+        for (int tile = 0; tile < OV_AIR; ++tile)
+            if (tile != excluded_tile && overhaul_tile_allowed(s, sample, tile, n_sym))
+                choices[count++] = tile;
+        for (int fuel = 0; fuel < s->overhaul_fuel_count; ++fuel) {
+            const int variants = s->overhaul_fuels[fuel].self_priming ? 1 : 4;
+            for (int source = 0; source < variants; ++source) {
+                const int tile = OV_CELL_BASE + fuel * 4 + source;
+                if (tile != excluded_tile && overhaul_tile_allowed(s, sample, tile, n_sym))
+                    choices[count++] = tile;
+            }
+        }
+        if (!count) return -1;
+        return choices[pcg32_bounded(&opt->rng, (uint32_t)count)];
+    }
     int choices[TILE_COUNT + 1];
     int count = 0;
     if (include_air && excluded_tile != TILE_AIR) choices[count++] = TILE_AIR;
@@ -164,6 +262,8 @@ static int choose_random_allowed_tile_except(Opt *opt, const Sample *sample, int
 static int mutate_fuel_line(Opt *opt, Sample *sample);
 
 static int choose_initial_tile(Opt *opt, const Sample *sample, int n_sym) {
+    if (opt->settings->algorithm == ALGORITHM_OVERHAUL)
+        return choose_random_allowed_tile_except(opt, sample, n_sym, false, -1);
     int available_coolers[TILE_CELL];
     size_t cooler_count = 0U;
     for (int tile = 0; tile < TILE_CELL; ++tile) {
@@ -195,16 +295,27 @@ static int choose_initial_tile(Opt *opt, const Sample *sample, int n_sym) {
 }
 
 static int mutate_coordinate(Opt *opt, Sample *sample, Coord c) {
+    const Settings *s = opt->settings;
+    const int air = settings_tile_air(s);
     const int n_sym = get_n_sym(opt, c.x, c.y, c.z);
-    const int old_tile = sample->state[state_index(opt->settings, c.x, c.y, c.z)];
-    if (old_tile != TILE_AIR) sample->limit[old_tile] += n_sym;
+    const int old_tile = sample->state[state_index(s, c.x, c.y, c.z)];
+    if (old_tile != air) {
+        if (s->algorithm == ALGORITHM_OVERHAUL) overhaul_adjust_limit(s, sample, old_tile, n_sym);
+        else sample->limit[old_tile] += n_sym;
+    }
 
     const int new_tile = choose_random_allowed_tile_except(opt, sample, n_sym, true, old_tile);
     if (new_tile < 0) {
-        if (old_tile != TILE_AIR) sample->limit[old_tile] -= n_sym;
+        if (old_tile != air) {
+            if (s->algorithm == ALGORITHM_OVERHAUL) overhaul_adjust_limit(s, sample, old_tile, -n_sym);
+            else sample->limit[old_tile] -= n_sym;
+        }
         return 0;
     }
-    if (new_tile != TILE_AIR) sample->limit[new_tile] -= n_sym;
+    if (new_tile != air) {
+        if (s->algorithm == ALGORITHM_OVERHAUL) overhaul_adjust_limit(s, sample, new_tile, -n_sym);
+        else sample->limit[new_tile] -= n_sym;
+    }
     set_tile_with_sym(opt, sample, c.x, c.y, c.z, new_tile);
     return 1;
 }
@@ -214,10 +325,18 @@ static void swap_samples(Sample *a, Sample *b) {
     a->state = b->state;
     b->state = state_tmp;
 
-    int limits_tmp[TILE_COUNT];
+    int limits_tmp[TILE_STORAGE_COUNT];
+    int fuel_tmp[FISSION_MAX_OVERHAUL_FUELS];
+    int source_tmp[FISSION_OVERHAUL_SOURCE_TYPES];
     memcpy(limits_tmp, a->limit, sizeof(limits_tmp));
     memcpy(a->limit, b->limit, sizeof(a->limit));
     memcpy(b->limit, limits_tmp, sizeof(b->limit));
+    memcpy(fuel_tmp, a->fuel_limit, sizeof(fuel_tmp));
+    memcpy(a->fuel_limit, b->fuel_limit, sizeof(a->fuel_limit));
+    memcpy(b->fuel_limit, fuel_tmp, sizeof(b->fuel_limit));
+    memcpy(source_tmp, a->source_limit, sizeof(source_tmp));
+    memcpy(a->source_limit, b->source_limit, sizeof(a->source_limit));
+    memcpy(b->source_limit, source_tmp, sizeof(b->source_limit));
 
     Evaluation value_tmp = a->value;
     a->value = b->value;
@@ -228,8 +347,12 @@ static int randomize_sample_unscored(Opt *opt, Sample *sample) {
     const Settings *s = opt->settings;
     shuffle_coords(opt);
     memcpy(sample->limit, s->limit, sizeof(sample->limit));
+    for (int i = 0; i < FISSION_MAX_OVERHAUL_FUELS; ++i)
+        sample->fuel_limit[i] = i < s->overhaul_fuel_count ? s->overhaul_fuels[i].limit : -1;
+    memcpy(sample->source_limit, s->overhaul_source_limit, sizeof(sample->source_limit));
+    const int air = settings_tile_air(s);
     const size_t volume = volume_of(s);
-    for (size_t i = 0; i < volume; ++i) sample->state[i] = TILE_AIR;
+    for (size_t i = 0; i < volume; ++i) sample->state[i] = air;
     const double density = s->init_min_occupancy +
         pcg32_unit(&opt->rng) * (s->init_max_occupancy - s->init_min_occupancy);
     for (size_t i = 0; i < opt->allowed_count; ++i) {
@@ -238,11 +361,12 @@ static int randomize_sample_unscored(Opt *opt, Sample *sample) {
         const int n_sym = get_n_sym(opt, c.x, c.y, c.z);
         const int new_tile = choose_initial_tile(opt, sample, n_sym);
         if (new_tile < 0) continue;
-        sample->limit[new_tile] -= n_sym;
+        if (s->algorithm == ALGORITHM_OVERHAUL) overhaul_adjust_limit(s, sample, new_tile, -n_sym);
+        else sample->limit[new_tile] -= n_sym;
         set_tile_with_sym(opt, sample, c.x, c.y, c.z, new_tile);
     }
 
-    if (pcg32_bounded(&opt->rng, 4U) == 0U) {
+    if (s->algorithm == ALGORITHM_PRE_OVERHAUL && pcg32_bounded(&opt->rng, 4U) == 0U) {
         const int line_seeds = 1 + (int)pcg32_bounded(&opt->rng, 2U);
         for (int i = 0; i < line_seeds; ++i) (void)mutate_fuel_line(opt, sample);
     }
@@ -259,6 +383,16 @@ static int restart(Opt *opt) {
 }
 
 static double heuristic_fitness(const Opt *opt, const Sample *sample) {
+    if (opt->settings->algorithm == ALGORITHM_OVERHAUL) {
+        const double min_crit = overhaul_min_criticality(opt->settings);
+        double score = raw_fitness(opt, &sample->value);
+        score += fmin((double)sample->value.total_raw_flux, min_crit) / min_crit;
+        score += fmin((double)sample->value.max_cell_flux, min_crit) / min_crit;
+        score -= (double)sample->value.total_positive_net_heat / overhaul_min_heat(opt->settings);
+        if (opt->settings->overhaul_controllable)
+            score -= (double)sample->value.active_cells_with_shield;
+        return score;
+    }
     const double score = raw_fitness(opt, &sample->value);
     const double scale = fmax(opt->settings->fuel_base_heat, sample->value.heat);
     if (!feasible(opt, &sample->value)) {
@@ -273,6 +407,8 @@ static double heuristic_fitness(const Opt *opt, const Sample *sample) {
 }
 
 static double secondary_waste(const Settings *settings, const Evaluation *value) {
+    if (settings->algorithm == ALGORITHM_OVERHAUL)
+        return (double)value->total_positive_net_heat + (double)value->active_cells_with_shield;
     const double scale = fmax(settings->fuel_base_heat, value->heat);
     return (double)value->invalid_count + fmax(0.0, -value->net_heat) / scale;
 }
@@ -301,9 +437,10 @@ static int update_best(Opt *opt, const Sample *candidate) {
         const Coord c = cleaned->value.invalid_tiles[i];
         const size_t index = state_index(opt->settings, c.x, c.y, c.z);
         const int tile = cleaned->state[index];
-        if (tile != TILE_AIR) {
-            ++cleaned->limit[tile];
-            cleaned->state[index] = TILE_AIR;
+        if (tile != settings_tile_air(opt->settings)) {
+            if (opt->settings->algorithm == ALGORITHM_OVERHAUL) overhaul_adjust_limit(opt->settings, cleaned, tile, 1);
+            else ++cleaned->limit[tile];
+            cleaned->state[index] = settings_tile_air(opt->settings);
             removed_invalid_tile = true;
         }
     }
@@ -353,9 +490,10 @@ static int update_best_batch(Opt *opt, Sample *candidates, size_t count) {
             const Coord c = cleaned->value.invalid_tiles[i];
             const size_t index = state_index(opt->settings, c.x, c.y, c.z);
             const int tile = cleaned->state[index];
-            if (tile != TILE_AIR) {
-                ++cleaned->limit[tile];
-                cleaned->state[index] = TILE_AIR;
+            if (tile != settings_tile_air(opt->settings)) {
+                if (opt->settings->algorithm == ALGORITHM_OVERHAUL) overhaul_adjust_limit(opt->settings, cleaned, tile, 1);
+                else ++cleaned->limit[tile];
+                cleaned->state[index] = settings_tile_air(opt->settings);
                 removed_invalid_tile = true;
             }
         }
@@ -688,6 +826,12 @@ enum {
 
 static int apply_search_move(Opt *opt, Sample *sample, size_t move,
         size_t *executed_move) {
+    if (opt->settings->algorithm == ALGORITHM_OVERHAUL) {
+        const Coord c = opt->allowed_coords[(size_t)pcg32_bounded(&opt->rng, (uint32_t)opt->allowed_count)];
+        const int changed = mutate_coordinate(opt, sample, c);
+        if (executed_move) *executed_move = SA_MOVE_SINGLE;
+        return changed;
+    }
     int changed = 0;
     size_t actual_move = move;
     switch (move) {
@@ -891,6 +1035,16 @@ static size_t mga_tournament(Opt *opt,
 
 static int mga_crossover(Opt *opt, Sample *child, const Sample *a, const Sample *b) {
     const Settings *s = opt->settings;
+    if (s->algorithm == ALGORITHM_OVERHAUL) {
+        (void)b;
+        if (sample_copy(child, a, s)) return -1;
+        const size_t mutations = 1U + (size_t)pcg32_bounded(&opt->rng, 4U);
+        for (size_t i = 0U; i < mutations; ++i) {
+            const size_t at = (size_t)pcg32_bounded(&opt->rng, (uint32_t)opt->allowed_count);
+            (void)mutate_coordinate(opt, child, opt->allowed_coords[at]);
+        }
+        return 0;
+    }
     const int starts[3] = {
         s->sym_x ? s->size_x / 2 : 0,
         s->sym_y ? s->size_y / 2 : 0,
@@ -1030,6 +1184,9 @@ int opt_init_heuristic_with_gpu(Opt *opt, const Settings *settings,
                 opt->allowed_coords[p++] = (Coord){x, y, z};
     if (sample_init(&opt->parent, settings) || sample_init(&opt->best, settings)) goto fail;
     memcpy(opt->best.limit, settings->limit, sizeof(opt->best.limit));
+    for (int i = 0; i < FISSION_MAX_OVERHAUL_FUELS; ++i)
+        opt->best.fuel_limit[i] = i < settings->overhaul_fuel_count ? settings->overhaul_fuels[i].limit : -1;
+    memcpy(opt->best.source_limit, settings->overhaul_source_limit, sizeof(opt->best.source_limit));
     for (int i = 0; i < FISSION_N_CHILDREN; ++i) if (sample_init(&opt->children[i], settings)) goto fail;
     const int cap = volume < 343U ? (int)volume : 343;
     opt->max_converge = cap * 16;
@@ -1040,7 +1197,17 @@ int opt_init_heuristic_with_gpu(Opt *opt, const Settings *settings,
     if (heuristic == HEURISTIC_MLP && settings->use_neural_net) {
         int n_features = 0;
         int n_mapped = 1;
-        for (int i = 0; i < TILE_COUNT; ++i) if (settings->limit[i] != 0) ++n_mapped;
+        if (settings->algorithm == ALGORITHM_OVERHAUL) {
+            for (int i = 0; i < OV_AIR; ++i) if (settings->limit[i] != 0) ++n_mapped;
+            for (int fuel = 0; fuel < settings->overhaul_fuel_count; ++fuel) {
+                const int variants = settings->overhaul_fuels[fuel].self_priming ? 1 : 4;
+                if (settings->overhaul_fuels[fuel].limit == 0) continue;
+                for (int source = 0; source < variants; ++source)
+                    if (source == 0 || settings->overhaul_source_limit[source - 1] != 0) ++n_mapped;
+            }
+        } else {
+            for (int i = 0; i < TILE_COUNT; ++i) if (settings->limit[i] != 0) ++n_mapped;
+        }
         n_features = n_mapped * 2 - 1 + 5 + FISSION_NET_SPATIAL_FEATURES;
         if (net_create(&opt->net, n_features, &opt->rng)) goto fail;
         if (net_configure_map(opt->net, settings)) goto fail;
@@ -1049,7 +1216,7 @@ int opt_init_heuristic_with_gpu(Opt *opt, const Settings *settings,
     opt->parent_fitness = heuristic == HEURISTIC_MLP
         ? current_fitness(opt, &opt->parent)
         : heuristic_fitness(opt, &opt->parent);
-    for (size_t i = 0; i < volume; ++i) opt->best.state[i] = TILE_AIR;
+    for (size_t i = 0; i < volume; ++i) opt->best.state[i] = settings_tile_air(settings);
     if (evaluate_sample(opt, &opt->best)) goto fail;
     if (heuristic != HEURISTIC_MLP && update_best(opt, &opt->parent) < 0) goto fail;
 
@@ -1120,7 +1287,7 @@ int opt_init_heuristic_with_gpu(Opt *opt, const Settings *settings,
         opt->tabu_until = calloc(opt->tabu_capacity, sizeof(*opt->tabu_until));
         if (!opt->tabu_tile || !opt->tabu_until) goto fail;
         for (size_t i = 0; i < opt->tabu_capacity; ++i)
-            opt->tabu_tile[i] = TILE_AIR;
+            opt->tabu_tile[i] = settings_tile_air(settings);
     }
 
     if (heuristic == HEURISTIC_SA && calibrate_sa_temperature(opt)) goto fail;
@@ -1522,7 +1689,7 @@ static int opt_step_tabu(Opt *opt) {
         opt->parent_fitness = heuristic_fitness(opt, &opt->parent);
         memset(opt->tabu_until, 0, opt->tabu_capacity * sizeof(*opt->tabu_until));
         for (size_t i = 0; i < opt->tabu_capacity; ++i)
-            opt->tabu_tile[i] = TILE_AIR;
+            opt->tabu_tile[i] = settings_tile_air(opt->settings);
         opt->sa_stagnation = 0U;
         ++opt->n_episode;
     }

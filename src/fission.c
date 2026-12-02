@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 void pcg32_seed(Pcg32 *rng, uint64_t seed, uint64_t sequence) {
     rng->state = 0U;
@@ -36,7 +37,16 @@ double pcg32_unit(Pcg32 *rng) {
 
 void settings_defaults(Settings *settings) {
     memset(settings, 0, sizeof(*settings));
-    for (int i = 0; i < TILE_COUNT; ++i) settings->limit[i] = -1;
+    for (int i = 0; i < TILE_STORAGE_COUNT; ++i) settings->limit[i] = -1;
+    settings->algorithm = ALGORITHM_PRE_OVERHAUL;
+    settings->overhaul_fuel_count = 1;
+    settings->overhaul_fuels[0] = (OverhaulFuel){
+        .efficiency = 1.25, .limit = -1, .criticality = 234, .heat = 40,
+        .self_priming = false
+    };
+    settings->overhaul_source_limit[0] = -1;
+    settings->overhaul_source_limit[1] = 0;
+    settings->overhaul_source_limit[2] = 0;
     settings->ensure_active_cooler_accessible = true;
     settings->ensure_heat_neutral = true;
     settings->goal = GOAL_POWER;
@@ -58,8 +68,41 @@ void settings_defaults(Settings *settings) {
     settings->tabu_max_tenure = 19;
 }
 
+
+const char *algorithm_name(Algorithm algorithm) {
+    switch (algorithm) {
+        case ALGORITHM_PRE_OVERHAUL: return "pre-overhaul";
+        case ALGORITHM_OVERHAUL: return "overhaul";
+        default: return "unknown";
+    }
+}
+
+int settings_tile_air(const Settings *settings) {
+    return settings && settings->algorithm == ALGORITHM_OVERHAUL ? OV_AIR : TILE_AIR;
+}
+
+int settings_overhaul_tile_end(const Settings *settings) {
+    if (!settings || settings->algorithm != ALGORITHM_OVERHAUL) return TILE_AIR + 1;
+    return OV_CELL_BASE + settings->overhaul_fuel_count * 4;
+}
+
+int settings_set_algorithm(Settings *settings, const char *algorithm, char *error, size_t error_size) {
+    if (!settings || !algorithm) return -1;
+    if (!strcasecmp(algorithm, "pre-overhaul")) settings->algorithm = ALGORITHM_PRE_OVERHAUL;
+    else if (!strcasecmp(algorithm, "overhaul")) settings->algorithm = ALGORITHM_OVERHAUL;
+    else {
+        if (error && error_size)
+            (void)snprintf(error, error_size, "algorithm must be pre-overhaul or overhaul (got '%s')", algorithm);
+        return -1;
+    }
+    if (error && error_size) error[0] = '\0';
+    return 0;
+}
+
 int settings_validate(const Settings *s, char *error, size_t error_size) {
 #define FAIL(...) do { if (error && error_size) (void)snprintf(error, error_size, __VA_ARGS__); return -1; } while (0)
+    if (s->algorithm != ALGORITHM_PRE_OVERHAUL && s->algorithm != ALGORITHM_OVERHAUL)
+        FAIL("algorithm must be pre-overhaul or overhaul");
     if (s->size_x < 1 || s->size_y < 1 || s->size_z < 1) FAIL("core dimensions must all be positive integers");
     if ((size_t)s->size_x > SIZE_MAX / (size_t)s->size_y ||
         (size_t)s->size_x * (size_t)s->size_y > SIZE_MAX / (size_t)s->size_z) {
@@ -69,9 +112,12 @@ int settings_validate(const Settings *s, char *error, size_t error_size) {
     if (volume > SIZE_MAX / sizeof(Coord) || volume > SIZE_MAX / sizeof(size_t) || volume > INT32_MAX) {
         FAIL("core dimensions exceed the supported allocation, block-counter, or coordinate range");
     }
-    if (!isfinite(s->fuel_base_power) || s->fuel_base_power <= 0.0) FAIL("fuel_base_power must be finite and greater than zero");
-    if (!isfinite(s->fuel_base_heat) || s->fuel_base_heat <= 0.0) FAIL("fuel_base_heat must be finite and greater than zero");
-    if (s->goal < GOAL_POWER || s->goal > GOAL_EFFICIENCY) FAIL("goal must be power, breeder, or efficiency");
+    if (s->algorithm == ALGORITHM_PRE_OVERHAUL) {
+        if (!isfinite(s->fuel_base_power) || s->fuel_base_power <= 0.0) FAIL("fuel_base_power must be finite and greater than zero");
+        if (!isfinite(s->fuel_base_heat) || s->fuel_base_heat <= 0.0) FAIL("fuel_base_heat must be finite and greater than zero");
+    }
+    if (s->goal < GOAL_POWER || s->goal > (s->algorithm == ALGORITHM_OVERHAUL ? GOAL_IRRADIATION : GOAL_EFFICIENCY))
+        FAIL("goal is not supported by the selected algorithm");
     if (!isfinite(s->init_min_occupancy) || !isfinite(s->init_max_occupancy) ||
         s->init_min_occupancy < 0.0 || s->init_max_occupancy > 1.0 ||
         s->init_min_occupancy > s->init_max_occupancy)
@@ -98,8 +144,23 @@ int settings_validate(const Settings *s, char *error, size_t error_size) {
         FAIL("heuristics tabu_candidates must be between 1 and %d", FISSION_TABU_MAX_CANDIDATES);
     if (s->tabu_min_tenure < 1 || s->tabu_max_tenure < s->tabu_min_tenure || s->tabu_max_tenure > 1024)
         FAIL("heuristics tabu tenure must satisfy 1 <= tabu_min_tenure <= tabu_max_tenure <= 1024");
-    for (int i = 0; i < TILE_COUNT; ++i) {
-        if (s->limit[i] < -1) FAIL("limit for tile %s must be -1 (unlimited) or non-negative", tile_name(i));
+    const int limit_count = s->algorithm == ALGORITHM_OVERHAUL ? OV_AIR : TILE_COUNT;
+    for (int i = 0; i < limit_count; ++i) {
+        if (s->limit[i] < -1) FAIL("limit for tile %s must be -1 (unlimited) or non-negative",
+            s->algorithm == ALGORITHM_OVERHAUL ? overhaul_tile_name(i) : tile_name(i));
+    }
+    if (s->algorithm == ALGORITHM_OVERHAUL) {
+        if (s->overhaul_fuel_count < 1 || s->overhaul_fuel_count > FISSION_MAX_OVERHAUL_FUELS)
+            FAIL("overhaul fuel_count must be between 1 and %d", FISSION_MAX_OVERHAUL_FUELS);
+        for (int i = 0; i < s->overhaul_fuel_count; ++i) {
+            const OverhaulFuel *fuel = &s->overhaul_fuels[i];
+            if (!isfinite(fuel->efficiency) || fuel->efficiency <= 0.0 ||
+                fuel->heat <= 0 || fuel->criticality <= 0 || fuel->limit < -1)
+                FAIL("overhaul fuel_%d requires positive efficiency, heat, criticality and a limit >= -1", i);
+        }
+        for (int i = 0; i < FISSION_OVERHAUL_SOURCE_TYPES; ++i)
+            if (s->overhaul_source_limit[i] < -1)
+                FAIL("overhaul source limit %d must be -1 (unlimited) or non-negative", i);
     }
     for (int i = 0; i < TILE_CELL; ++i) {
         if (!isfinite(s->cooling_rates[i]) || s->cooling_rates[i] < 0.0)
@@ -205,6 +266,7 @@ int evaluator_init(Evaluator *e, const Settings *s) {
 }
 
 void evaluator_destroy(Evaluator *e) {
+    overhaul_destroy(e);
     evaluator_gpu_destroy(e);
     free(e->gpu_host.states);
     free(e->gpu_host.accessible);
@@ -739,6 +801,12 @@ int evaluator_run_batch(Evaluator *e, const int *const *states,
     for (size_t i = 0U; i < count; ++i)
         if (!states[i] || !results[i]) return -1;
 
+    if (e->settings->algorithm == ALGORITHM_OVERHAUL) {
+        for (size_t i = 0U; i < count; ++i)
+            if (overhaul_evaluate(e, states[i], results[i])) return -1;
+        return 0;
+    }
+
     if (evaluator_gpu_enabled(e)) {
         char gpu_error[256] = "";
         bool gpu_ok = false;
@@ -832,7 +900,7 @@ int sample_init(Sample *sample, const Settings *s) {
     sample->state = malloc(volume * sizeof(*sample->state));
     if (!sample->state) return -1;
     evaluation_init(&sample->value);
-    for (size_t i = 0; i < volume; ++i) sample->state[i] = TILE_AIR;
+    for (size_t i = 0; i < volume; ++i) sample->state[i] = settings_tile_air(s);
     return 0;
 }
 
@@ -847,6 +915,8 @@ int sample_copy(Sample *dst, const Sample *src, const Settings *s) {
     if (!dst->state || !src->state) return -1;
     memcpy(dst->state, src->state, volume * sizeof(*dst->state));
     memcpy(dst->limit, src->limit, sizeof(dst->limit));
+    memcpy(dst->fuel_limit, src->fuel_limit, sizeof(dst->fuel_limit));
+    memcpy(dst->source_limit, src->source_limit, sizeof(dst->source_limit));
     dst->value.power_mult = src->value.power_mult;
     dst->value.heat_mult = src->value.heat_mult;
     dst->value.cooling = src->value.cooling;
@@ -859,6 +929,17 @@ int sample_copy(Sample *dst, const Sample *src, const Settings *s) {
     dst->value.avg_power = src->value.avg_power;
     dst->value.avg_breed = src->value.avg_breed;
     dst->value.efficiency = src->value.efficiency;
+    dst->value.raw_output = src->value.raw_output;
+    dst->value.raw_efficiency = src->value.raw_efficiency;
+    dst->value.density = src->value.density;
+    dst->value.sparsity_penalty = src->value.sparsity_penalty;
+    dst->value.n_functional_blocks = src->value.n_functional_blocks;
+    dst->value.total_positive_net_heat = src->value.total_positive_net_heat;
+    dst->value.irradiator_flux = src->value.irradiator_flux;
+    dst->value.n_active_cells = src->value.n_active_cells;
+    dst->value.active_cells_with_shield = src->value.active_cells_with_shield;
+    dst->value.total_raw_flux = src->value.total_raw_flux;
+    dst->value.max_cell_flux = src->value.max_cell_flux;
     if (src->value.invalid_count > dst->value.invalid_capacity) {
         Coord *p = realloc(dst->value.invalid_tiles, src->value.invalid_count * sizeof(*p));
         if (!p) return -1;
@@ -868,6 +949,26 @@ int sample_copy(Sample *dst, const Sample *src, const Settings *s) {
     if (src->value.invalid_count) memcpy(dst->value.invalid_tiles, src->value.invalid_tiles, src->value.invalid_count * sizeof(*dst->value.invalid_tiles));
     dst->value.invalid_count = src->value.invalid_count;
     return 0;
+}
+
+const char *overhaul_tile_name(int tile) {
+    static const char *const names[OV_AIR + 1] = {
+        "water", "iron", "redstone", "quartz", "obsidian", "nether_brick",
+        "glowstone", "lapis", "gold", "prismarine", "sea_lantern", "end_stone",
+        "purpur", "diamond", "emerald", "copper", "tin", "lead", "boron",
+        "lithium", "magnesium", "manganese", "aluminum", "silver", "fluorite",
+        "villiaumite", "cobalt", "arsenic", "niobium", "helium", "enderium",
+        "chromium", "moderator_1", "moderator_2", "moderator_3", "reflector_1",
+        "reflector_2", "shield", "irradiator", "conductor", "air"
+    };
+    if (tile >= 0 && tile <= OV_AIR) return names[tile];
+    if (tile >= OV_CELL_BASE && tile < TILE_STORAGE_COUNT) {
+        static _Thread_local char cell_name[40];
+        (void)snprintf(cell_name, sizeof(cell_name), "fuel_%d_source_%d",
+            (tile - OV_CELL_BASE) / 4, (tile - OV_CELL_BASE) % 4);
+        return cell_name;
+    }
+    return "unknown";
 }
 
 const char *tile_name(int tile) {
@@ -883,5 +984,21 @@ const char *tile_name(int tile) {
     if (tile == TILE_CELL) return "fuel_cell";
     if (tile == TILE_MODERATOR) return "moderator";
     if (tile == TILE_AIR) return "air";
+    static const char *const overhaul_names[OV_AIR + 1] = {
+        "water", "iron", "redstone", "quartz", "obsidian", "nether_brick",
+        "glowstone", "lapis", "gold", "prismarine", "sea_lantern", "end_stone",
+        "purpur", "diamond", "emerald", "copper", "tin", "lead", "boron",
+        "lithium", "magnesium", "manganese", "aluminum", "silver", "fluorite",
+        "villiaumite", "cobalt", "arsenic", "niobium", "helium", "enderium",
+        "chromium", "moderator_1", "moderator_2", "moderator_3", "reflector_1",
+        "reflector_2", "shield", "irradiator", "conductor", "air"
+    };
+    if (tile >= 0 && tile <= OV_AIR) return overhaul_names[tile];
+    if (tile >= OV_CELL_BASE && tile < TILE_STORAGE_COUNT) {
+        static _Thread_local char cell_name[32];
+        (void)snprintf(cell_name, sizeof(cell_name), "fuel_%d_source_%d",
+            (tile - OV_CELL_BASE) / 4, (tile - OV_CELL_BASE) % 4);
+        return cell_name;
+    }
     return "unknown";
 }
