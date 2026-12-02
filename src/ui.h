@@ -35,7 +35,8 @@ double current_rss_mib(void);
 
 bool ui_terminal_ok(void);
 
-int ui_preferences_load(Settings *settings, UiRunOptions *options, char *error, size_t error_size);
+int ui_preferences_load(Algorithm algorithm, Settings *settings, UiRunOptions *options,
+    char *error, size_t error_size);
 
 int ui_run(Settings *run_settings, Opt *opt, bool opt_loaded, UiRunOptions *options,
     const UiEnv *env, UiResult *result);

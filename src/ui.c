@@ -56,8 +56,9 @@ static int ensure_directory(const char *path) {
 #endif
 }
 
-static int ui_preference_paths(char *settings_path, size_t settings_size,
+static int ui_preference_paths(Algorithm algorithm, char *settings_path, size_t settings_size,
         char *options_path, size_t options_size, bool create_directory) {
+    if (algorithm != ALGORITHM_PRE_OVERHAUL && algorithm != ALGORITHM_OVERHAUL) return -1;
     char fallback[UI_PREF_PATH_SIZE];
 #ifdef _WIN32
     const char *base = getenv("APPDATA");
@@ -89,8 +90,10 @@ static int ui_preference_paths(char *settings_path, size_t settings_size,
     if (create_directory && ensure_directory(directory)) return -1;
 #endif
 
-    const int settings_n = snprintf(settings_path, settings_size, "%s/ui.ini", directory);
-    const int options_n = snprintf(options_path, options_size, "%s/ui.options", directory);
+    const int settings_n = snprintf(settings_path, settings_size, "%s/ui.%s.ini", directory,
+        algorithm_name(algorithm));
+    const int options_n = snprintf(options_path, options_size, "%s/ui.%s.options", directory,
+        algorithm_name(algorithm));
     if (settings_n < 0 || (size_t)settings_n >= settings_size ||
         options_n < 0 || (size_t)options_n >= options_size) return -1;
     return 0;
@@ -271,20 +274,23 @@ static int load_run_preferences(const char *path, UiRunOptions *options) {
     return failed ? -1 : 0;
 }
 
-int ui_preferences_load(Settings *settings, UiRunOptions *options, char *error, size_t error_size) {
+int ui_preferences_load(Algorithm algorithm, Settings *settings, UiRunOptions *options,
+        char *error, size_t error_size) {
     if (!settings || !options) return -1;
     if (error && error_size) error[0] = '\0';
     char settings_path[UI_PREF_PATH_SIZE], options_path[UI_PREF_PATH_SIZE];
-    if (ui_preference_paths(settings_path, sizeof(settings_path), options_path, sizeof(options_path), false))
+    if (ui_preference_paths(algorithm, settings_path, sizeof(settings_path), options_path, sizeof(options_path), false))
         return 0;
 
     Settings loaded_settings = *settings;
+    loaded_settings.algorithm = algorithm;
     UiRunOptions loaded_options = *options;
     FILE *probe = fopen(settings_path, "r");
     if (probe) {
         (void)fclose(probe);
         char detail[256];
-        if (load_ini_file(settings_path, &loaded_settings, detail, sizeof(detail))) {
+        if (load_ini_file_for_algorithm(settings_path, &loaded_settings, true, algorithm,
+                detail, sizeof(detail))) {
             if (error && error_size) (void)snprintf(error, error_size, "%s", detail);
             return -1;
         }
@@ -304,7 +310,8 @@ int ui_preferences_load(Settings *settings, UiRunOptions *options, char *error, 
 
 static int ui_preferences_save(const Settings *settings, const UiRunOptions *options) {
     char settings_path[UI_PREF_PATH_SIZE], options_path[UI_PREF_PATH_SIZE];
-    if (ui_preference_paths(settings_path, sizeof(settings_path), options_path, sizeof(options_path), true))
+    if (ui_preference_paths(settings->algorithm, settings_path, sizeof(settings_path),
+            options_path, sizeof(options_path), true))
         return -1;
     if (write_preference_file(settings_path, write_settings_preferences, settings)) return -1;
     if (write_preference_file(options_path, write_run_preferences, options)) return -1;
@@ -2554,6 +2561,7 @@ int ui_run(Settings *run_settings, Opt *opt, bool opt_loaded, UiRunOptions *opti
     u->edit = *run_settings;
     u->edit_default = u->edit;
     ui_settings_defaults(&u->all_default);
+    u->all_default.algorithm = run_settings->algorithm;
     u->run = *options;
     u->run_default = u->run;
     u->all_run_default = ui_run_defaults();

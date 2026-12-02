@@ -590,9 +590,10 @@ static int run_ui(const CliOptions *cli) {
         .timeout_seconds = 0.0,
         .oom_mib = 0.0,
     };
-    if (ui_preferences_load(&settings, &options, error, sizeof(error)))
+    const Algorithm ui_algorithm = cli->algorithm_set ? cli->algorithm : ALGORITHM_PRE_OVERHAUL;
+    settings.algorithm = ui_algorithm;
+    if (ui_preferences_load(ui_algorithm, &settings, &options, error, sizeof(error)))
         (void)fprintf(stderr, "warning: saved UI preferences were ignored (%s)\n", error);
-    if (cli->algorithm_set) settings.algorithm = cli->algorithm;
     if (cli->heuristic_set) options.heuristic = cli->heuristic;
     if (cli->seed_set) options.seed = cli->seed;
     if (cli->gpu_set) options.use_gpu = true;
