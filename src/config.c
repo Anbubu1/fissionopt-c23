@@ -43,7 +43,7 @@ typedef struct {
 } FuelPreset;
 
 static const FuelPreset fuel_presets[] = {
-#include "fuel_presets.inc"
+#include "po_fuel_presets.inc"
 };
 
 int settings_set_fuel_type(Settings *settings, const char *fuel_type, char *error, size_t error_size) {
