@@ -1015,9 +1015,9 @@ const unsigned char *overhaul_tile_rgb(int tile) {
         { 240, 128, 128 }, // He
         {   0, 128, 128 }, // Ed
         {   0, 191, 255 }, // Cr
-        {   0,   0,   0 }, // ##:
-        { 205, 215, 188 }, // ==:
-        { 102,  71, 212 }, // --:
+        {  64,  64,  64 }, // ##: moderator — match pre-overhaul moderator
+        {  64,  64,  64 }, // ==: moderator — match pre-overhaul moderator
+        {  64,  64,  64 }, // --: moderator — match pre-overhaul moderator
         { 194, 153, 109 }, // =):
         { 144, 103,  59 }, // -):
         { 128, 128, 128 }, // <>:
