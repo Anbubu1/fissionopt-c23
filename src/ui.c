@@ -888,11 +888,11 @@ static Style tile_style(int tile) {
 }
 
 static Style overhaul_tile_style(int tile) {
+    if (tile < 0 || tile == OV_AIR || tile >= TILE_STORAGE_COUNT) return (Style){COL_ANSI(8), COL_DEFAULT, ATTR_DIM};
     const unsigned char *rgb = overhaul_tile_rgb(tile);
     const unsigned r = rgb[0], g = rgb[1], b = rgb[2];
     const unsigned lum = (299U * r + 587U * g + 114U * b) / 1000U;
-    return (Style){lum > 140U ? COL_RGB(0, 0, 0) : COL_RGB(255, 255, 255),
-        COL_RGB(r, g, b), tile < 0 || tile > OV_AIR ? ATTR_DIM : 0};
+    return (Style){lum > 140U ? COL_RGB(0, 0, 0) : COL_RGB(255, 255, 255), COL_RGB(r, g, b), 0};
 }
 
 static const char *overhaul_ui_code(int tile, char code[4]) {
