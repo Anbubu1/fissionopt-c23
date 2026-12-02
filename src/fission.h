@@ -282,6 +282,8 @@ const char *fuel_preset_at(size_t index, double *power, double *heat);
 size_t cooling_preset_count(void);
 const char *cooling_preset_at(size_t index, const double **rates);
 void print_fuel_types(FILE *stream);
+void print_fuel_types_for_algorithm(FILE *stream, Algorithm algorithm);
+void print_all_fuel_types(FILE *stream);
 void print_cooling_presets(FILE *stream);
 void print_ini_template(FILE *stream);
 void print_ini_template_for_algorithm(FILE *stream, Algorithm algorithm);

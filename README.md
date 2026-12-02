@@ -97,7 +97,7 @@ conductor = -1
 
 Supported Overhaul objectives are `output`, `fuel-use`, `efficiency`, and `irradiation`. Set `controllable = true` to enforce the shield-on inactive-cell constraint. `[overhaul_limits]` accepts per-block counts for all heat sinks, moderators, reflectors, shields, irradiators, and conductors; `-1` is unlimited and `0` prohibits a block. `fuel_N_limit` and the three `source_*_limit` values limit fuel cells and source variants separately.
 
-The terminal UI has ruleset-specific settings: pre-overhaul exposes fuel base power/heat and cooling rates, while Overhaul exposes its objective, controllability, fuel definitions, neutron-source caps, and Overhaul block limits. `--fuel-type` and `--preset` are pre-overhaul-only options. The Overhaul evaluator always runs on the CPU; requesting `--gpu` falls back to CPU evaluation with a warning.
+The terminal UI has ruleset-specific settings: pre-overhaul exposes fuel base power/heat and cooling rates, while Overhaul exposes its objective, controllability, fuel definitions, neutron-source caps, and Overhaul block limits. `--fuel-type` selects from the pre-overhaul preset list by default, or from the Overhaul preset list when `--algorithm overhaul` (or an Overhaul INI) is selected. Use `--help` or `--help --fuel-type` to list both groups. `--preset` remains pre-overhaul-only. The Overhaul evaluator always runs on the CPU; requesting `--gpu` falls back to CPU evaluation with a warning.
 
 ## Terminal UI
 
@@ -135,9 +135,9 @@ The pre-overhaul objective is `power`, `breeder`, or `efficiency`; the Overhaul 
 | `--oom N` | Stop when RSS reaches N MiB at the next completed optimizer step. |
 | `--heuristic NAME` | Select `sa` (default), `mlp`, `mga`, or `tabu`. |
 | `--seed U64` | Set the decimal unsigned 64-bit PRNG seed for a new run (default `5489`). |
-| `--fuel-type NAME` | Override INI fuel power/heat using a named preset. |
+| `--fuel-type NAME` | Select a fuel preset from the pre-overhaul or Overhaul list according to the selected algorithm. |
 | `--preset NAME` | Override INI cooling rates using `default` (default), `e2e`, or `po3`. |
-| `--ui` | Open the interactive terminal UI (see [Terminal UI](#terminal-ui)). `--ini` or `--continue` is optional; `--algorithm` selects the ruleset. `--heuristic`, `--seed`, `--gpu`, `--timeout` and `--oom` pre-fill matching options. `--fuel-type` and `--preset` apply only to pre-overhaul. Requires an interactive terminal. |
+| `--ui` | Open the interactive terminal UI (see [Terminal UI](#terminal-ui)). `--ini` or `--continue` is optional; `--algorithm` selects the ruleset. `--heuristic`, `--seed`, `--gpu`, `--timeout` and `--oom` pre-fill matching options. `--fuel-type` follows the selected algorithm; `--preset` remains pre-overhaul-only. Requires an interactive terminal. |
 | `--gpu` | Attempt OpenCL acceleration for batched candidate evaluation and the spatial evaluator; fall back to CPU if unavailable. OpenCL acceleration should only be considered for interiors of more than 1000 blocks of volume. |
 
 Only one of `--ini` and `--continue` may be specified (with `--ui` both are optional, but still mutually exclusive). A checkpoint is written when timeout, OOM, SIGINT, SIGTERM, or an optimizer error stops the run.
@@ -159,11 +159,17 @@ The `[heuristics]` defaults are: initialization occupancy 0.40–0.80, family we
 
 ## Fuel presets
 
-`--fuel-type NAME` overrides `fuel_base_power` and `fuel_base_heat` after loading the selected INI file. Preset names are lowercase; `Def` is removed, the mod prefix is separated with a hyphen, atomic numbers are prefixed with a hyphen, and terminal `O` is written as `-oxide`. For example, `E2ELECm247O` becomes `e2e-lecm-247-oxide`. An unknown name prints the complete list of valid preset names and their power/heat values. Fuel presets can be used with `--ini`, not `--continue`.
+`--fuel-type NAME` selects a preset from the list associated with the active algorithm. Without `--algorithm`, pre-overhaul is the default; an algorithm in the INI file is used when no CLI override is supplied. Fuel presets can be used with `--ini`, not `--continue`.
+
+For **pre-overhaul**, the preset overrides `fuel_base_power` and `fuel_base_heat`. Names are lowercase; `Def` is removed, the mod prefix is separated with a hyphen, atomic numbers are prefixed with a hyphen, and terminal `O` is written as `-oxide`. For example, `E2ELECm247O` becomes `e2e-lecm-247-oxide`.
+
+For **Overhaul**, the preset overrides the first fuel definition's efficiency, criticality, heat, and self-priming values. Its configured fuel limit and any additional fuel definitions are preserved. Names are taken from the Overhaul fuel presets, such as `hea-242-ox`, `hea-242-ni`, and `hea-242-za`.
+
+An invalid preset lists the names for the selected algorithm. Plain `--help` and `--help --fuel-type` list both algorithm-specific groups regardless of the selected algorithm.
 
 ## Cooling-rate presets
 
-`--preset NAME` replaces all 30 passive and active cooler rates from the INI file after it has been loaded. The accepted names are `default`, `e2e`, and `po3`; the default is `default` even when the option is omitted. Consequently, custom `[cooling]` values in the INI file are replaced by the selected preset. Run `--help --preset` to list the valid cooling presets, or `--help --fuel-type` to list every valid fuel preset. Cooling presets can be used with `--ini`, not `--continue`.
+`--preset NAME` replaces all 30 passive and active cooler rates from the INI file after it has been loaded. The accepted names are `default`, `e2e`, and `po3`; the default is `default` even when the option is omitted. Consequently, custom `[cooling]` values in the INI file are replaced by the selected preset. Run `--help --preset` to list the valid cooling presets. Plain `--help` and `--help --fuel-type` list every fuel preset for both algorithms. Cooling presets can be used with `--ini`, not `--continue`.
 
 ## GPU evaluation
 

@@ -9,6 +9,13 @@
 #include <string.h>
 #include <strings.h>
 
+int settings_set_overhaul_fuel_type(Settings *settings, const char *fuel_type,
+        char *error, size_t error_size);
+void print_overhaul_fuel_types(FILE *stream);
+void print_overhaul_ini_template(FILE *stream);
+int overhaul_config_handler(Settings *settings, const char *section,
+        const char *name, const char *value, char *error, size_t error_size);
+
 static const double default_rates[TILE_CELL] = {
     60, 90, 90, 120, 130, 120, 150, 140, 120, 160, 80, 160, 80, 120, 110,
     150, 3200, 3000, 4800, 4000, 2800, 7000, 6600, 5400, 6400, 2400, 3600, 2600, 3000, 3600
@@ -47,6 +54,8 @@ static const FuelPreset fuel_presets[] = {
 };
 
 int settings_set_fuel_type(Settings *settings, const char *fuel_type, char *error, size_t error_size) {
+    if (settings && settings->algorithm == ALGORITHM_OVERHAUL)
+        return settings_set_overhaul_fuel_type(settings, fuel_type, error, error_size);
     if (!settings || !fuel_type || !fuel_type[0]) {
         if (error && error_size) (void)snprintf(error, error_size, "fuel type must be a non-empty preset name");
         return -1;
@@ -65,11 +74,23 @@ int settings_set_fuel_type(Settings *settings, const char *fuel_type, char *erro
 
 void print_fuel_types(FILE *stream) {
     if (!stream) return;
-    (void)fputs("Valid fuel types (name: base power, base heat):\n", stream);
+    (void)fputs("Valid pre-overhaul fuel types (name: base power, base heat):\n", stream);
     for (size_t i = 0; i < sizeof(fuel_presets) / sizeof(fuel_presets[0]); ++i) {
         (void)fprintf(stream, "  %-24s %.10g, %.10g\n",
             fuel_presets[i].name, fuel_presets[i].power, fuel_presets[i].heat);
     }
+}
+
+void print_fuel_types_for_algorithm(FILE *stream, Algorithm algorithm) {
+    if (algorithm == ALGORITHM_OVERHAUL) print_overhaul_fuel_types(stream);
+    else print_fuel_types(stream);
+}
+
+void print_all_fuel_types(FILE *stream) {
+    if (!stream) return;
+    print_fuel_types(stream);
+    fputc('\n', stream);
+    print_overhaul_fuel_types(stream);
 }
 
 size_t fuel_preset_count(void) {
@@ -161,18 +182,21 @@ static int tile_from_name(const char *name) {
     return -1;
 }
 
-static int overhaul_tile_from_name(const char *name) {
-    for (int tile = 0; tile < OV_AIR; ++tile)
-        if (!strcasecmp(name, overhaul_tile_name(tile))) return tile;
-    return -1;
-}
-
 static int config_handler(void *user, const char *section, const char *name, const char *value) {
     IniContext *ctx = user;
     Settings *s = ctx->settings;
     int iv = 0;
     double dv = 0.0;
     bool bv = false;
+
+    if (!strcasecmp(section, "overhaul") || !strcasecmp(section, "overhaul_limits")) {
+        char detail[256] = {0};
+        if (overhaul_config_handler(s, section, name, value, detail, sizeof(detail))) {
+            set_error(ctx, section, name, detail[0] ? detail : "invalid Overhaul setting");
+            return 0;
+        }
+        return 1;
+    }
 
     if (!strcasecmp(section, "core")) {
         if (!strcasecmp(name, "algorithm")) {
@@ -215,76 +239,6 @@ static int config_handler(void *user, const char *section, const char *name, con
         }
         set_error(ctx, section, name, "unknown core setting");
         return 0;
-    }
-
-    if (!strcasecmp(section, "overhaul")) {
-        if (!strcasecmp(name, "fuel_count")) {
-            if (!parse_int(value, &iv) || iv < 1 || iv > FISSION_MAX_OVERHAUL_FUELS) {
-                set_error(ctx, section, name, "expected a positive integer within the 16-fuel limit");
-                return 0;
-            }
-            s->overhaul_fuel_count = iv;
-            return 1;
-        }
-        if (!strcasecmp(name, "controllable")) {
-            if (!parse_bool(value, &bv)) { set_error(ctx, section, name, "expected a boolean"); return 0; }
-            s->overhaul_controllable = bv;
-            return 1;
-        }
-        if (!strcasecmp(name, "goal")) {
-            if (!strcasecmp(value, "output") || !strcasecmp(value, "power")) s->goal = GOAL_POWER;
-            else if (!strcasecmp(value, "fuel-use") || !strcasecmp(value, "breeder")) s->goal = GOAL_BREEDER;
-            else if (!strcasecmp(value, "efficiency")) s->goal = GOAL_EFFICIENCY;
-            else if (!strcasecmp(value, "irradiation")) s->goal = GOAL_IRRADIATION;
-            else { set_error(ctx, section, name, "expected output, fuel-use, efficiency, or irradiation"); return 0; }
-            return 1;
-        }
-        if (!strncasecmp(name, "fuel_", 5)) {
-            const char *cursor = name + 5;
-            char *end = nullptr;
-            const long fuel_index = strtol(cursor, &end, 10);
-            if (end == cursor || fuel_index < 0 || fuel_index >= FISSION_MAX_OVERHAUL_FUELS || *end != '_') {
-                set_error(ctx, section, name, "expected fuel_N_efficiency, fuel_N_limit, fuel_N_criticality, fuel_N_heat, or fuel_N_self_priming");
-                return 0;
-            }
-            OverhaulFuel *fuel = &s->overhaul_fuels[fuel_index];
-            const char *field = end + 1;
-            if (!strcasecmp(field, "efficiency")) {
-                if (!parse_double(value, &dv) || dv <= 0.0) { set_error(ctx, section, name, "expected a positive finite number"); return 0; }
-                fuel->efficiency = dv;
-            } else if (!strcasecmp(field, "limit")) {
-                if (!parse_int(value, &iv) || iv < -1) { set_error(ctx, section, name, "expected -1 or a non-negative integer"); return 0; }
-                fuel->limit = iv;
-            } else if (!strcasecmp(field, "criticality")) {
-                if (!parse_int(value, &iv) || iv <= 0) { set_error(ctx, section, name, "expected a positive integer"); return 0; }
-                fuel->criticality = iv;
-            } else if (!strcasecmp(field, "heat")) {
-                if (!parse_int(value, &iv) || iv <= 0) { set_error(ctx, section, name, "expected a positive integer"); return 0; }
-                fuel->heat = iv;
-            } else if (!strcasecmp(field, "self_priming")) {
-                if (!parse_bool(value, &bv)) { set_error(ctx, section, name, "expected a boolean"); return 0; }
-                fuel->self_priming = bv;
-            } else { set_error(ctx, section, name, "unknown fuel field"); return 0; }
-            return 1;
-        }
-        if (!strcasecmp(name, "source_cf252_limit") || !strcasecmp(name, "source_po_be_limit") ||
-            !strcasecmp(name, "source_ra_be_limit")) {
-            if (!parse_int(value, &iv) || iv < -1) { set_error(ctx, section, name, "expected -1 or a non-negative integer"); return 0; }
-            const int source = !strcasecmp(name, "source_cf252_limit") ? 0 :
-                (!strcasecmp(name, "source_po_be_limit") ? 1 : 2);
-            s->overhaul_source_limit[source] = iv;
-            return 1;
-        }
-        set_error(ctx, section, name, "unknown Overhaul setting");
-        return 0;
-    }
-
-    if (!strcasecmp(section, "overhaul_limits")) {
-        const int tile = overhaul_tile_from_name(name);
-        if (tile < 0) { set_error(ctx, section, name, "unknown Overhaul block name"); return 0; }
-        if (!parse_int(value, &iv) || iv < -1) { set_error(ctx, section, name, "expected -1 or a non-negative integer"); return 0; }
-        s->limit[tile] = iv;
-        return 1;
     }
 
     if (!strcasecmp(section, "neural_net")) {
@@ -339,7 +293,7 @@ static int config_handler(void *user, const char *section, const char *name, con
         return 1;
     }
 
-    set_error(ctx, section, name, "unknown section (use core, overhaul, overhaul_limits, neural_net, limits, cooling, or heuristics)");
+    set_error(ctx, section, name, "unknown section (use core, neural_net, limits, cooling, or heuristics)");
     return 0;
 }
 
@@ -416,41 +370,11 @@ void print_ini_template(FILE *stream) {
 
 
 void print_ini_template_for_algorithm(FILE *stream, Algorithm algorithm) {
-    if (algorithm != ALGORITHM_OVERHAUL) {
-        print_ini_template(stream);
+    if (algorithm == ALGORITHM_OVERHAUL) {
+        print_overhaul_ini_template(stream);
         return;
     }
-    (void)fputs(
-        "; NuclearCraft: Overhauled fission interior ruleset.\n"
-        "; Fuel efficiency is a multiplier (1.25 = 125%); heat and criticality are per fuel.\n"
-        "; Source types: Cf-252, Po-Be and Ra-Be. -1 means unlimited.\n\n"
-        "[core]\n"
-        "algorithm = overhaul\n"
-        "size_x = 7\nsize_y = 7\nsize_z = 7\n"
-        "; Mirror mutations across each interior axis.\n"
-        "sym_x = true\nsym_y = true\nsym_z = true\n\n"
-        "[overhaul]\n"
-        "; Objective: output, fuel-use, efficiency, or irradiation.\n"
-        "goal = output\n"
-        "; Require a reactor that can be shut down.\n"
-        "controllable = false\n"
-        "fuel_count = 1\n"
-        "fuel_0_efficiency = 1.25\n"
-        "fuel_0_limit = -1\n"
-        "fuel_0_criticality = 234\n"
-        "fuel_0_heat = 40\n"
-        "fuel_0_self_priming = false\n"
-        "source_cf252_limit = -1\nsource_po_be_limit = 0\nsource_ra_be_limit = 0\n\n"
-        "[overhaul_limits]\n"
-        "; Overhaul heat sinks, moderators, reflectors, shields, irradiators and conductors.\n"
-        "; -1 = unlimited, 0 = disabled.\n"
-        "water = -1\niron = -1\nredstone = -1\nquartz = -1\nobsidian = -1\nnether_brick = -1\n"
-        "glowstone = -1\nlapis = -1\ngold = -1\nprismarine = -1\nsea_lantern = -1\nend_stone = -1\n"
-        "purpur = -1\ndiamond = -1\nemerald = -1\ncopper = -1\ntin = -1\nlead = -1\nboron = -1\n"
-        "lithium = -1\nmagnesium = -1\nmanganese = -1\naluminum = -1\nsilver = -1\nfluorite = -1\n"
-        "villiaumite = -1\ncobalt = -1\narsenic = -1\nniobium = -1\nhelium = -1\nenderium = -1\nchromium = -1\n"
-        "moderator_1 = -1\nmoderator_2 = -1\nmoderator_3 = -1\nreflector_1 = -1\nreflector_2 = -1\n"
-        "shield = -1\nirradiator = -1\nconductor = -1\n", stream);
+    print_ini_template(stream);
 }
 
 int load_ini_file_for_algorithm(const char *path, Settings *settings,

@@ -44,6 +44,10 @@ static void signal_handler(int signo) {
     stop_signal = signo;
 }
 
+static Algorithm cli_fuel_algorithm(const CliOptions *options) {
+    return options->algorithm_set ? options->algorithm : ALGORITHM_PRE_OVERHAUL;
+}
+
 static void print_help(FILE *stream) {
     (void)fputs(
         "FissionOpt - NuclearCraft fission reactor optimizer\n\n"
@@ -67,8 +71,8 @@ static void print_help(FILE *stream) {
         "                            (short-term-memory Tabu Search).\n"
         "                            available only for deprecated legacy compatibility.\n"
         "      --seed U64           Set the PRNG seed for a new run (default: 5489).\n"
-        "      --fuel-type NAME     Override fuel_base_power and fuel_base_heat using\n"
-        "                            a named fuel preset. Invalid names list all presets.\n"
+        "      --fuel-type NAME     Select a fuel preset for the chosen algorithm.\n"
+        "                            Pre-overhaul is the default; Overhaul uses its own presets.\n"
         "      --preset NAME        Override INI cooling rates.\n"
         "                            Valid presets: default, e2e, po3.\n"
         "      --ui                 Open an interactive terminal UI: edit every option with the\n"
@@ -94,6 +98,7 @@ static void print_help(FILE *stream) {
         "  fissionopt --ui --ini reactor.ini --heuristic tabu\n"
         "  fissionopt --ini-template > reactor.ini\n",
         stream);
+    print_all_fuel_types(stream);
 }
 
 static bool print_option_help(FILE *stream, const char *option) {
@@ -118,8 +123,8 @@ static bool print_option_help(FILE *stream, const char *option) {
     } else if (!strcmp(option, "--seed") || !strcmp(option, "seed")) {
         (void)fputs("--seed U64\nSet the 64-bit unsigned PRNG seed for a new run. Defaults to 5489; a checkpoint restores its saved random-generator state.\n", stream);
     } else if (!strcmp(option, "--fuel-type") || !strcmp(option, "fuel-type")) {
-        (void)fputs("--fuel-type NAME\nOverride fuel_base_power and fuel_base_heat from the INI configuration with a named fuel preset. Use a listed normalized key such as e2e-lecm-247-oxide.\n", stream);
-        print_fuel_types(stream);
+        (void)fputs("--fuel-type NAME\nSelect a named fuel preset for the active --algorithm. Pre-overhaul presets set base power/heat; Overhaul presets set efficiency, criticality, heat, and self-priming.\n", stream);
+        print_all_fuel_types(stream);
     } else if (!strcmp(option, "--preset") || !strcmp(option, "preset")) {
         (void)fputs("--preset NAME\nOverride all 30 cooling rates from the INI configuration.\n", stream);
         print_cooling_presets(stream);
@@ -217,7 +222,7 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
             !strcmp(arg, "--preset") || !strcmp(arg, "--seed")) {
             if (i + 1 >= argc) {
                 (void)fprintf(stderr, "error: %s requires a parameter\n", arg);
-                if (!strcmp(arg, "--fuel-type")) print_fuel_types(stderr);
+                if (!strcmp(arg, "--fuel-type")) print_fuel_types_for_algorithm(stderr, cli_fuel_algorithm(options));
                 else if (!strcmp(arg, "--preset")) print_cooling_presets(stderr);
                 return -1;
             }
@@ -255,7 +260,7 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
             } else if (!strcmp(arg, "--fuel-type")) {
                 if (options->fuel_type_set || !value[0] || value[0] == '-') {
                     (void)fputs("error: --fuel-type expects one non-empty preset name and may only be specified once\n", stderr);
-                    print_fuel_types(stderr);
+                    print_fuel_types_for_algorithm(stderr, cli_fuel_algorithm(options));
                     return -1;
                 }
                 options->fuel_type = value;
@@ -629,8 +634,9 @@ static int run_ui(const CliOptions *cli) {
                 return 2;
             }
         }
-        if (settings.algorithm == ALGORITHM_OVERHAUL && (cli->fuel_type_set || cli->cooling_preset_set)) {
-            (void)fputs("error: --fuel-type and --preset apply only to pre-overhaul; configure Overhaul fuels in [overhaul]\n", stderr);
+        if (settings.algorithm == ALGORITHM_OVERHAUL && cli->cooling_preset_set) {
+            (void)fputs("error: --preset applies only to pre-overhaul; Overhaul cooling is defined by its heat-sink rules\n", stderr);
+            print_cooling_presets(stderr);
             return 2;
         }
         if (settings.algorithm == ALGORITHM_PRE_OVERHAUL &&
@@ -639,10 +645,9 @@ static int run_ui(const CliOptions *cli) {
             print_cooling_presets(stderr);
             return 2;
         }
-        if (settings.algorithm == ALGORITHM_PRE_OVERHAUL && cli->fuel_type_set &&
-            settings_set_fuel_type(&settings, cli->fuel_type, error, sizeof(error))) {
+        if (cli->fuel_type_set && settings_set_fuel_type(&settings, cli->fuel_type, error, sizeof(error))) {
             (void)fprintf(stderr, "error: %s\n", error);
-            print_fuel_types(stderr);
+            print_fuel_types_for_algorithm(stderr, settings.algorithm);
             return 2;
         }
     }
@@ -699,18 +704,20 @@ int main(int argc, char **argv) {
             (void)fprintf(stderr, "error: %s\n", error);
             return 2;
         }
-        if (settings.algorithm == ALGORITHM_OVERHAUL && (cli.fuel_type_set || cli.cooling_preset_set)) {
-            (void)fputs("error: --fuel-type and --preset apply only to pre-overhaul; configure Overhaul fuels in [overhaul]\n", stderr);
+        if (settings.algorithm == ALGORITHM_OVERHAUL && cli.cooling_preset_set) {
+            (void)fputs("error: --preset applies only to pre-overhaul; Overhaul cooling is defined by its heat-sink rules\n", stderr);
+            print_cooling_presets(stderr);
             return 2;
         }
-        if (settings_set_cooling_preset(&settings, cli.cooling_preset, error, sizeof(error))) {
+        if (settings.algorithm == ALGORITHM_PRE_OVERHAUL &&
+            settings_set_cooling_preset(&settings, cli.cooling_preset, error, sizeof(error))) {
             (void)fprintf(stderr, "error: %s\n", error);
             print_cooling_presets(stderr);
             return 2;
         }
         if (cli.fuel_type_set && settings_set_fuel_type(&settings, cli.fuel_type, error, sizeof(error))) {
             (void)fprintf(stderr, "error: %s\n", error);
-            print_fuel_types(stderr);
+            print_fuel_types_for_algorithm(stderr, settings.algorithm);
             return 2;
         }
         const Heuristic heuristic = cli.heuristic_set ? cli.heuristic : HEURISTIC_SA;
