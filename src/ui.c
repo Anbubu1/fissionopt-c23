@@ -936,6 +936,8 @@ typedef struct {
     size_t vis[MAX_ROWS], vis_n;
     size_t sel, scroll;
     bool editing;
+    bool preset_search;
+    size_t preset_search_selected;
     char ebuf[48];
     size_t elen;
     int layer_page, layers_per_page, layer_pages;
@@ -1018,7 +1020,7 @@ static void build_rows(Ui *u) {
         add_field(u, S_CORE, "Controllable", R_BOOL, TGT_SETTINGS, SO(overhaul_controllable), 0, 1, 1, 0, "Require a design that can be turned off.");
         add_action(u, "Add custom fuel", A_ADD_FUEL, "Append a fuel with default values, then edit its properties below.");
         add_field(u, S_CORE, "Fuel preset", R_OV_FUEL_PRESET, TGT_SETTINGS, 0, 0, 0, 0, 0,
-            "Left/Right browses the OX, NI and ZA presets; Enter adds the selected preset as a new fuel.");
+            "Left/Right browses presets; Enter opens a live substring search to add a fuel.");
         for (int fuel = 0; fuel < u->edit.overhaul_fuel_count; ++fuel) {
             char label[32];
             const size_t base = SO(overhaul_fuels) + (size_t)fuel * sizeof(OverhaulFuel);
@@ -1044,7 +1046,8 @@ static void build_rows(Ui *u) {
             u->rows[u->row_n - 1].unlimited = true;
         }
     } else {
-        add_field(u, S_CORE, "Fuel preset", R_FUEL, TGT_SETTINGS, 0, 0, 0, 0, 0, "Left/Right cycles presets; Enter types a name such as e2e-lecm-247-oxide.");
+        add_field(u, S_CORE, "Fuel preset", R_FUEL, TGT_SETTINGS, 0, 0, 0, 0, 0,
+            "Left/Right cycles presets; Enter opens a live substring search.");
         add_field(u, S_CORE, "Fuel base power (RF/t)", R_DOUBLE, TGT_SETTINGS, SO(fuel_base_power), 1e-6, 1e12, 0, 0, "Base power from the fuel tooltip (not JEI).");
         add_field(u, S_CORE, "Fuel base heat (H/t)", R_DOUBLE, TGT_SETTINGS, SO(fuel_base_heat), 1e-6, 1e12, 0, 0, "Base heat from the fuel tooltip (not JEI).");
         add_field(u, S_CORE, "Goal", R_ENUM, TGT_SETTINGS, SO(goal), 0, 2, 1, 0, "Optimise average power, fuel use rate (breeding) or efficiency.");
@@ -1289,6 +1292,146 @@ static int cycle_index(int current, int count, int delta) {
     return ((current + delta) % count + count) % count;
 }
 
+static unsigned char preset_search_lower(unsigned char c) {
+    return c >= 'A' && c <= 'Z' ? (unsigned char)(c - 'A' + 'a') : c;
+}
+
+static bool preset_name_contains(const char *name, const char *query) {
+    if (!query[0]) return true;
+    for (const char *start = name; *start; ++start) {
+        const char *a = start, *b = query;
+        while (*a && *b && preset_search_lower((unsigned char)*a) ==
+                preset_search_lower((unsigned char)*b)) {
+            ++a;
+            ++b;
+        }
+        if (!*b) return true;
+    }
+    return false;
+}
+
+static size_t preset_search_count(const Ui *u) {
+    return u->edit.algorithm == ALGORITHM_OVERHAUL ?
+        OVERHAUL_FUEL_PRESET_COUNT : fuel_preset_count();
+}
+
+static const char *preset_search_name(const Ui *u, size_t index) {
+    if (u->edit.algorithm == ALGORITHM_OVERHAUL)
+        return index < OVERHAUL_FUEL_PRESET_COUNT ? overhaul_fuel_presets[index].name : nullptr;
+    return fuel_preset_at(index, nullptr, nullptr);
+}
+
+static size_t preset_search_match_count(const Ui *u) {
+    const size_t count = preset_search_count(u);
+    size_t matches = 0;
+    for (size_t i = 0; i < count; ++i)
+        if (preset_name_contains(preset_search_name(u, i), u->ebuf)) ++matches;
+    return matches;
+}
+
+static const char *preset_search_match_at(const Ui *u, size_t match_index,
+        size_t *preset_index) {
+    const size_t count = preset_search_count(u);
+    size_t match = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const char *name = preset_search_name(u, i);
+        if (!preset_name_contains(name, u->ebuf)) continue;
+        if (match++ == match_index) {
+            if (preset_index) *preset_index = i;
+            return name;
+        }
+    }
+    return nullptr;
+}
+
+static void preset_search_open(Ui *u, const Row *r) {
+    if (row_locked(u, r)) {
+        set_msg(u, true, "Stop the active run before changing fuel presets.");
+        return;
+    }
+    u->preset_search = true;
+    if (u->edit.algorithm == ALGORITHM_OVERHAUL) {
+        u->preset_search_selected = u->overhaul_preset_index % OVERHAUL_FUEL_PRESET_COUNT;
+    } else {
+        const int current = fuel_index(&u->edit);
+        u->preset_search_selected = current >= 0 ? (size_t)current : 0U;
+    }
+    u->elen = 0;
+    u->ebuf[0] = '\0';
+    u->view = 0;
+    u->dirty = true;
+}
+
+static bool preset_search_apply(Ui *u) {
+    size_t index = 0;
+    const char *name = preset_search_match_at(u, u->preset_search_selected, &index);
+    if (!name) {
+        set_msg(u, true, "No fuel presets match '%s'.", u->ebuf);
+        return false;
+    }
+    if (u->edit.algorithm == ALGORITHM_OVERHAUL) {
+        const OverhaulFuelPreset *preset = &overhaul_fuel_presets[index];
+        const OverhaulFuel fuel = {
+            .efficiency = preset->efficiency, .limit = -1,
+            .criticality = preset->criticality, .heat = preset->heat,
+            .self_priming = preset->self_priming
+        };
+        const int before = u->edit.overhaul_fuel_count;
+        add_overhaul_fuel(u, &fuel, preset->name);
+        if (u->edit.overhaul_fuel_count == before) return false;
+    } else {
+        char error[96];
+        if (settings_set_fuel_type(&u->edit, name, error, sizeof(error))) {
+            set_msg(u, true, "Unable to select fuel preset '%s'.", name);
+            return false;
+        }
+        set_msg(u, false, "Selected fuel preset %s.", name);
+        u->dirty = true;
+    }
+    u->preset_search = false;
+    u->elen = 0;
+    u->ebuf[0] = '\0';
+    return true;
+}
+
+static void handle_preset_search_key(Ui *u, int k) {
+    const size_t matches = preset_search_match_count(u);
+    if (k == K_ENTER) {
+        (void)preset_search_apply(u);
+    } else if (k == K_ESC || k == K_CTRL_C) {
+        u->preset_search = false;
+        u->elen = 0;
+        u->ebuf[0] = '\0';
+    } else if (k == K_BACKSPACE) {
+        if (u->elen) u->ebuf[--u->elen] = '\0';
+        u->preset_search_selected = 0;
+    } else if (k == K_DEL || k == K_CTRL_U) {
+        u->elen = 0;
+        u->ebuf[0] = '\0';
+        u->preset_search_selected = 0;
+    } else if (k == K_UP || k == K_DOWN) {
+        if (matches) {
+            if (k == K_UP)
+                u->preset_search_selected = u->preset_search_selected ?
+                    u->preset_search_selected - 1 : matches - 1;
+            else
+                u->preset_search_selected = (u->preset_search_selected + 1) % matches;
+        }
+    } else if (k == K_HOME) {
+        u->preset_search_selected = 0;
+    } else if (k == K_END && matches) {
+        u->preset_search_selected = matches - 1;
+    } else if (k >= 0x20 && k < 0x7f && u->elen + 1 < sizeof(u->ebuf)) {
+        u->ebuf[u->elen++] = (char)k;
+        u->ebuf[u->elen] = '\0';
+        u->preset_search_selected = 0;
+    }
+    const size_t updated_matches = preset_search_match_count(u);
+    if (updated_matches && u->preset_search_selected >= updated_matches)
+        u->preset_search_selected = updated_matches - 1;
+    u->dirty = true;
+}
+
 static void row_value_text(Ui *u, const Row *r, char *buf, size_t n) {
     switch (r->kind) {
         case R_BOOL: (void)snprintf(buf, n, row_get(u, r) != 0.0 ? "[x]" : "[ ]"); break;
@@ -1465,6 +1608,8 @@ static void reset_all_options(Ui *u) {
     u->run = u->all_run_default;
     u->run_default = u->all_run_default;
     u->editing = false;
+    u->preset_search = false;
+    u->preset_search_selected = 0;
     u->elen = 0;
     u->ebuf[0] = '\0';
     if (ui_preferences_save(&u->edit, &u->run))
@@ -1749,6 +1894,51 @@ static void draw_row(Ui *u, const Row *r, int x, int y, int w, bool sel) {
     scr_text(s, x + w - text_width(val) - 1, y, val, vs);
 }
 
+static void draw_preset_search(Ui *u, int px, int py, int pw, int ph, int selected_y) {
+    Screen *s = &u->scr;
+    const int popup_w = pw - 2;
+    int popup_h_limit = ph - 2;
+    if (popup_w < 16 || popup_h_limit < 4) return;
+    if (popup_h_limit > 11) popup_h_limit = 11;
+
+    const size_t matches = preset_search_match_count(u);
+    const size_t max_items = (size_t)(popup_h_limit - 3);
+    const size_t visible = matches ? (matches < max_items ? matches : max_items) : 1U;
+    const int popup_h = (int)visible + 3;
+    const int popup_x = px + 1;
+    int popup_y = selected_y + 1;
+    if (popup_y + popup_h > py + ph - 1) popup_y = selected_y - popup_h;
+    if (popup_y < py + 1) popup_y = py + 1;
+    if (popup_y + popup_h > py + ph - 1) popup_y = py + ph - 1 - popup_h;
+
+    size_t first = 0;
+    if (matches > visible && u->preset_search_selected >= visible)
+        first = u->preset_search_selected - visible + 1U;
+
+    scr_unclip(s);
+    scr_fill(s, popup_x, popup_y, popup_w, popup_h, ST_NORMAL);
+    scr_box(s, popup_x, popup_y, popup_w, popup_h, "Fuel preset search", ST_HEAD);
+    scr_clip(s, popup_x + 1, popup_y + 1, popup_w - 2, popup_h - 2);
+    scr_printf(s, popup_x + 2, popup_y + 1, ST_DIM, "Filter: %s_", u->ebuf);
+    if (!matches) {
+        scr_text(s, popup_x + 2, popup_y + 2, "No matching fuel presets", ST_WARN);
+    } else {
+        for (size_t i = 0; i < visible; ++i) {
+            const size_t match_index = first + i;
+            const char *name = preset_search_match_at(u, match_index, nullptr);
+            Style style = ST_NORMAL;
+            if (match_index == u->preset_search_selected) {
+                style = ST_HEAD;
+                style.attr |= ATTR_REV;
+            }
+            scr_fill(s, popup_x + 1, popup_y + 2 + (int)i, popup_w - 2, 1, style);
+            scr_printf(s, popup_x + 2, popup_y + 2 + (int)i, style, "%s%s",
+                match_index == u->preset_search_selected ? "> " : "  ", name ? name : "");
+        }
+    }
+    scr_unclip(s);
+}
+
 static void draw_settings(Ui *u, int px, int py, int pw, int ph) {
     Screen *s = &u->scr;
     scr_box(s, px, py, pw, ph, run_active(u) ? "Settings (locked while running)" : "Settings", ST_DIM);
@@ -1768,6 +1958,8 @@ static void draw_settings(Ui *u, int px, int py, int pw, int ph) {
     scr_unclip(s);
     if (u->scroll > 0) scr_text(s, px + pw - 2, py, "^", ST_BOLD);
     if (u->scroll + (size_t)h < u->vis_n) scr_text(s, px + pw - 2, py + ph - 1, "v", ST_BOLD);
+    if (u->preset_search)
+        draw_preset_search(u, px, py, pw, ph, y + (int)(selpos - u->scroll));
 }
 
 typedef struct {
@@ -2036,7 +2228,8 @@ static void draw_help(Ui *u, int rows, int cols) {
         "  Up / Down        select an option          Shift+Up/Down  skip 5 options",
         "  Ctrl+Up/Down     previous / next category  Home / End  first / last",
         "  Left / Right     change the value          Shift+Left/Right  change by x10",
-        "  Enter            toggle, press, or type an exact value (Esc cancels)",
+        "  Enter            toggle or edit; fuel presets open a live substring search (Esc cancels)",
+        "  Fuel search      type to filter, Up/Down choose, Enter select, Backspace erase",
         "  Backspace        reset the option to its starting value",
         "  Shift+Delete     reset every option to its application default",
         "  Tab / Shift+Tab  next / previous section   Left/Right on a header folds it",
@@ -2047,7 +2240,7 @@ static void draw_help(Ui *u, int rows, int cols) {
         "  PgUp / PgDn or [ ] layer pages     v switch settings / preview (narrow)",
         "  Locked options unlock after Stop. Timeout and RSS cap stay editable.",
         "Overhaul fuel setup",
-        "  Add custom fuel, or browse Fuel preset with Left/Right and press Enter to add it.",
+        "  Add custom fuel, or press Enter on Fuel preset to filter and select from the list.",
         "  Each configured fuel has a Remove fuel action; at least one fuel must remain.",
         "Legend (uppercase + underline = active cooler)",
     };
@@ -2117,7 +2310,10 @@ static void draw_all(Ui *u) {
     } else if (sel->hint) {
         scr_text(s, 1, rows - 3, sel->hint, ST_DIM);
     }
-    scr_text(s, 1, rows - 2, "Up/Dn select  Shift+Up/Dn skip 5  Ctrl+Up/Dn category  Left/Right change", ST_DIM);
+    if (u->preset_search)
+        scr_text(s, 1, rows - 2, "Type to filter  Up/Dn choose  Enter select  Backspace erase  Esc cancel", ST_DIM);
+    else
+        scr_text(s, 1, rows - 2, "Up/Dn select  Shift+Up/Dn skip 5  Ctrl+Up/Dn category  Left/Right change", ST_DIM);
     scr_text(s, 1, rows - 1, "r run/pause  s stop  c cont  j json  PgUp/Dn layers  v view  ? help  q quit", ST_DIM);
     if (u->help) draw_help(u, rows, cols);
     scr_flush(s);
@@ -2188,21 +2384,9 @@ static void row_activate(Ui *u) {
             else if (r->action == A_ADD_FUEL) add_overhaul_fuel(u, nullptr, nullptr);
             else if (r->action == A_REMOVE_FUEL) remove_overhaul_fuel(u, r->offset);
             break;
-        case R_OV_FUEL_PRESET: {
-            if (row_locked(u, r)) {
-                set_msg(u, true, "Stop the active run before changing Overhaul fuels.");
-                break;
-            }
-            const OverhaulFuelPreset *preset = &overhaul_fuel_presets[
-                u->overhaul_preset_index % OVERHAUL_FUEL_PRESET_COUNT];
-            const OverhaulFuel fuel = {
-                .efficiency = preset->efficiency, .limit = -1,
-                .criticality = preset->criticality, .heat = preset->heat,
-                .self_priming = preset->self_priming
-            };
-            add_overhaul_fuel(u, &fuel, preset->name);
+        case R_FUEL: case R_OV_FUEL_PRESET:
+            preset_search_open(u, r);
             break;
-        }
         case R_BOOL: case R_ENUM: row_adjust(u, r, 1, 1); break;
         default:
             if (row_locked(u, r)) {
@@ -2242,6 +2426,10 @@ static void handle_key(Ui *u, int k) {
     }
     if (u->help) {
         u->help = false;
+        return;
+    }
+    if (u->preset_search) {
+        handle_preset_search_key(u, k);
         return;
     }
     if (u->editing) {
