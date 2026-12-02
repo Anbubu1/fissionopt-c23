@@ -293,7 +293,7 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
     }
     if (options->ini_template) {
         if (options->ui || options->ini_path || options->continue_path || options->state_explicit || options->timeout_set ||
-            options->oom_set || options->heuristic_set || options->algorithm_set || options->fuel_type_set ||
+            options->oom_set || options->heuristic_set || options->fuel_type_set ||
             options->cooling_preset_set || options->seed_set || options->gpu_set) {
             (void)fputs("error: --ini-template cannot be combined with other options\n", stderr);
             return -1;
@@ -301,10 +301,6 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
         return 1;
     }
     if (options->ui) {
-        if (options->algorithm_set && options->algorithm == ALGORITHM_OVERHAUL) {
-            (void)fputs("error: --ui does not support the Overhaul ruleset; use --ini with --algorithm overhaul\n", stderr);
-            return -1;
-        }
         if (options->ini_path && options->continue_path) {
             (void)fputs("error: specify at most one of --ini PATH or --continue PATH with --ui\n", stderr);
             return -1;
@@ -577,10 +573,6 @@ static int finish_run(Opt *opt, const Settings *settings, const char *state_path
 }
 
 static int run_ui(const CliOptions *cli) {
-    if (cli->algorithm_set && cli->algorithm == ALGORITHM_OVERHAUL) {
-        (void)fputs("error: the terminal UI does not support the Overhaul ruleset\n", stderr);
-        return 2;
-    }
     if (!ui_terminal_ok()) {
         (void)fputs("error: --ui requires an interactive terminal on stdin and stdout (TERM must not be 'dumb')\n", stderr);
         return 2;
@@ -602,6 +594,7 @@ static int run_ui(const CliOptions *cli) {
     };
     if (ui_preferences_load(&settings, &options, error, sizeof(error)))
         (void)fprintf(stderr, "warning: saved UI preferences were ignored (%s)\n", error);
+    if (cli->algorithm_set) settings.algorithm = cli->algorithm;
     if (cli->heuristic_set) options.heuristic = cli->heuristic;
     if (cli->seed_set) options.seed = cli->seed;
     if (cli->gpu_set) options.use_gpu = true;
@@ -636,16 +629,18 @@ static int run_ui(const CliOptions *cli) {
                 return 2;
             }
         }
-        if (settings.algorithm != ALGORITHM_PRE_OVERHAUL) {
-            (void)fputs("error: the terminal UI supports only pre-overhaul\n", stderr);
+        if (settings.algorithm == ALGORITHM_OVERHAUL && (cli->fuel_type_set || cli->cooling_preset_set)) {
+            (void)fputs("error: --fuel-type and --preset apply only to pre-overhaul; configure Overhaul fuels in [overhaul]\n", stderr);
             return 2;
         }
-        if (settings_set_cooling_preset(&settings, cli->cooling_preset, error, sizeof(error))) {
+        if (settings.algorithm == ALGORITHM_PRE_OVERHAUL &&
+            settings_set_cooling_preset(&settings, cli->cooling_preset, error, sizeof(error))) {
             (void)fprintf(stderr, "error: %s\n", error);
             print_cooling_presets(stderr);
             return 2;
         }
-        if (cli->fuel_type_set && settings_set_fuel_type(&settings, cli->fuel_type, error, sizeof(error))) {
+        if (settings.algorithm == ALGORITHM_PRE_OVERHAUL && cli->fuel_type_set &&
+            settings_set_fuel_type(&settings, cli->fuel_type, error, sizeof(error))) {
             (void)fprintf(stderr, "error: %s\n", error);
             print_fuel_types(stderr);
             return 2;
@@ -669,7 +664,7 @@ int main(int argc, char **argv) {
     CliOptions cli;
     const int parse_status = parse_cli(argc, argv, &cli);
     if (parse_status > 0) {
-        if (cli.ini_template) print_ini_template(stdout);
+        if (cli.ini_template) print_ini_template_for_algorithm(stdout, cli.algorithm_set ? cli.algorithm : ALGORITHM_PRE_OVERHAUL);
         return 0;
     }
     if (parse_status < 0) return 2;

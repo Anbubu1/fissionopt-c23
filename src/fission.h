@@ -284,5 +284,6 @@ const char *cooling_preset_at(size_t index, const double **rates);
 void print_fuel_types(FILE *stream);
 void print_cooling_presets(FILE *stream);
 void print_ini_template(FILE *stream);
+void print_ini_template_for_algorithm(FILE *stream, Algorithm algorithm);
 int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, char *error, size_t error_size);
 int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error, size_t error_size);

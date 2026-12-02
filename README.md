@@ -97,14 +97,14 @@ conductor = -1
 
 Supported Overhaul objectives are `output`, `fuel-use`, `efficiency`, and `irradiation`. Set `controllable = true` to enforce the shield-on inactive-cell constraint. `[overhaul_limits]` accepts per-block counts for all heat sinks, moderators, reflectors, shields, irradiators, and conductors; `-1` is unlimited and `0` prohibits a block. `fuel_N_limit` and the three `source_*_limit` values limit fuel cells and source variants separately.
 
-The terminal UI, pre-overhaul `--fuel-type` presets, pre-overhaul `--preset` cooling-rate presets, and OpenCL evaluation do not implement Overhaul. The UI rejects the Overhaul algorithm; `--fuel-type` and `--preset` are rejected for Overhaul; and `--gpu` falls back to CPU evaluation with a warning. The Overhaul evaluator itself always runs on the CPU.
+The terminal UI has ruleset-specific settings: pre-overhaul exposes fuel base power/heat and cooling rates, while Overhaul exposes its objective, controllability, fuel definitions, neutron-source caps, and Overhaul block limits. `--fuel-type` and `--preset` are pre-overhaul-only options. The Overhaul evaluator always runs on the CPU; requesting `--gpu` falls back to CPU evaluation with a warning.
 
 ## Terminal UI
 
-`fissionopt --ui` opens a full-screen terminal interface for the pre-overhaul ruleset, modelled on the original FissionOpt web page: the same settings (core size, fuel, goal, symmetry, block limits, cooling rates) plus the search options of this build, next to a live preview of the best design found so far.
+`fissionopt --ui` opens a full-screen terminal interface for the selected ruleset. `--algorithm overhaul` or an Overhaul INI selects the Overhaul controls; otherwise the pre-overhaul controls are shown. The settings and reactor interior model follow the corresponding pre-overhaul or Overhaul FissionOpt web interface included in the reference codebase.
 
-- **Left panel, settings.** Move with Up/Down, change values with Left/Right (Shift+Left/Right changes by ×10), press Enter to type an exact value or toggle, and Backspace to reset an option to its starting value. Shift+Delete resets every option to the built-in UI defaults (stop an active run first). Tab / Shift+Tab jump between sections; Left/Right on a section header folds it. Fuel presets and cooling presets can be cycled or typed by name. Options that the selected heuristic ignores are dimmed. Invalid combinations are reported live at the bottom.
-- **Right panel, live preview.** Objective value, the web page's eight metrics (max power, heat, cooling, net heat, duty cycle, fuel use rate, efficiency, average power), step/evaluation counts and throughput, elapsed time, RSS, heuristic-specific status, a sparkline of the best objective (and of the training loss for MLP), block counts including casing, and the best layout drawn layer by layer in colour (X = rows, Y = height/layers, Z = columns; active coolers are uppercase and underlined). PgUp/PgDn page through Y layers when they do not fit.
+- **Left panel, settings.** Move with Up/Down, change values with Left/Right (Shift+Left/Right changes by ×10), press Enter to type an exact value or toggle, and Backspace to reset an option to its starting value. Shift+Delete resets every option to the built-in UI defaults (stop an active run first). Tab / Shift+Tab jump between sections; Left/Right on a section header folds it. Pre-overhaul offers fuel and cooling presets. Overhaul offers its objective, controllability, up to 16 fuel definitions (efficiency, limit, criticality, heat and self-priming), three neutron-source limits, and Overhaul block limits. Options that the selected heuristic ignores are dimmed. Invalid combinations are reported live at the bottom.
+- **Right panel, live preview.** Objective value, metrics, step/evaluation counts and throughput, elapsed time, RSS, heuristic-specific status, a sparkline of the best objective (and of the training loss for MLP), block counts including casing, and the best layout drawn layer by layer (X = rows, Y = height/layers, Z = columns). PgUp/PgDn page through Y layers when they do not fit. Overhaul uses its own block codes; the terminal UI's JSON export action is currently available only for pre-overhaul.
 - **Run control.** `r` starts a run (or pauses/resumes), `p` pauses, `s` stops, `c` continues a finished run, `j` writes `reactor.json` for NC-Reactor-Planner (same format as the web page's *Save JSON*), `q` quits, `?` shows all keys and the tile legend. Settings are locked while a run is active, except the timeout and RSS cap.
 - **Checkpoints and reports.** Whenever a run ends (stop, timeout, RSS cap, signal, error, quit) the checkpoint is written to `--state`, and on exit the usual summary and plain-text layout are printed to stderr. `--continue run.state --ui` opens the UI paused on the restored run.
 - **Saved UI preferences.** The complete settings and search options are saved when the UI exits and restored on the next `--ui` invocation. They are stored in `ui.ini` and `ui.options` under `${XDG_CONFIG_HOME:-$HOME/.config}/fissionopt/`; command-line options and an explicitly supplied `--ini` or `--continue` configuration take precedence. Shift+Delete also writes the built-in defaults immediately.
@@ -112,7 +112,7 @@ The terminal UI, pre-overhaul `--fuel-type` presets, pre-overhaul `--preset` coo
 
 ## INI format
 
-Run `--ini-template` for a fully commented example. The file has five sections:
+Run `--ini-template` for the pre-overhaul template, or `--ini-template --algorithm overhaul` for the separate Overhaul template. The pre-overhaul template has five sections:
 
 - `[core]`: interior dimensions (`size_x` = rows, `size_y` = vertical layers/height, `size_z` = columns), fuel base power/heat, objective, accessibility and heat-neutral constraints, and symmetry.
 - `[neural_net]`: whether to enable neural-network guidance for the MLP heuristic. Other heuristics ignore `use_neural_net`; disabling it skips the network and replay-pool allocations.
@@ -120,7 +120,7 @@ Run `--ini-template` for a fully commented example. The file has five sections:
 - `[cooling]`: cooling rates in H/t for the 15 normal and 15 active cooler variants; a new run replaces these values with `--preset` (default `default`).
 - `[heuristics]`: initialization density and tile-family weights, MGA novelty weight, SA calibration/acceptance settings, and Tabu candidate/tenure settings.
 
-The objective is `power`, `breeder`, or `efficiency`. Boolean values accept `true`/`false`, `yes`/`no`, `on`/`off`, and `1`/`0`.
+The pre-overhaul objective is `power`, `breeder`, or `efficiency`; the Overhaul objective is `output`, `fuel-use`, `efficiency`, or `irradiation`. Boolean values accept `true`/`false`, `yes`/`no`, `on`/`off`, and `1`/`0`.
 
 ## Options
 
@@ -128,7 +128,7 @@ The objective is `power`, `breeder`, or `efficiency`. Boolean values accept `tru
 |---|---|
 | `-h`, `--help [OPTION]` | Complete help, or short help for one option. |
 | `--ini PATH` | Load INI configuration. |
-| `--ini-template` | Print the commented INI template and exit. |
+| `--ini-template` | Print the pre-overhaul INI template; combine with `--algorithm overhaul` for the Overhaul template. |
 | `--continue PATH` | Resume a checkpoint, including its settings. |
 | `--state PATH` | Checkpoint output path. Defaults to `fissionopt.state`, or the `--continue` path when resuming. |
 | `--timeout N` | Stop after N seconds at the next completed optimizer step. |
@@ -137,7 +137,7 @@ The objective is `power`, `breeder`, or `efficiency`. Boolean values accept `tru
 | `--seed U64` | Set the decimal unsigned 64-bit PRNG seed for a new run (default `5489`). |
 | `--fuel-type NAME` | Override INI fuel power/heat using a named preset. |
 | `--preset NAME` | Override INI cooling rates using `default` (default), `e2e`, or `po3`. |
-| `--ui` | Open the interactive terminal UI (see [Terminal UI](#terminal-ui)). `--ini` or `--continue` is optional; `--heuristic`, `--seed`, `--gpu`, `--timeout`, `--oom`, `--fuel-type` and `--preset` pre-fill the matching options. Requires an interactive terminal. |
+| `--ui` | Open the interactive terminal UI (see [Terminal UI](#terminal-ui)). `--ini` or `--continue` is optional; `--algorithm` selects the ruleset. `--heuristic`, `--seed`, `--gpu`, `--timeout` and `--oom` pre-fill matching options. `--fuel-type` and `--preset` apply only to pre-overhaul. Requires an interactive terminal. |
 | `--gpu` | Attempt OpenCL acceleration for batched candidate evaluation and the spatial evaluator; fall back to CPU if unavailable. OpenCL acceleration should only be considered for interiors of more than 1000 blocks of volume. |
 
 Only one of `--ini` and `--continue` may be specified (with `--ui` both are optional, but still mutually exclusive). A checkpoint is written when timeout, OOM, SIGINT, SIGTERM, or an optimizer error stops the run.

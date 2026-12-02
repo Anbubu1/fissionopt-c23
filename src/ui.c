@@ -17,7 +17,7 @@
 static_assert(sizeof(Heuristic) == sizeof(int), "Heuristic must be int-sized");
 
 #define HIST_CAP 512
-#define MAX_ROWS 160
+#define MAX_ROWS 256
 #define MSG_SECONDS 4.0
 #define UI_PREF_PATH_SIZE 4096
 
@@ -98,6 +98,33 @@ static int ui_preference_paths(char *settings_path, size_t settings_size,
 
 static int write_settings_preferences(FILE *stream, const void *data) {
     const Settings *s = data;
+    if (s->algorithm == ALGORITHM_OVERHAUL) {
+        if (fprintf(stream,
+                "; FissionOpt Overhaul UI preferences.\\n\\n[core]\\n"
+                "algorithm = overhaul\\nsize_x = %d\\nsize_y = %d\\nsize_z = %d\\n"
+                "sym_x = %s\\nsym_y = %s\\nsym_z = %s\\n\\n"
+                "[overhaul]\\ngoal = %s\\ncontrollable = %s\\nfuel_count = %d\\n",
+                s->size_x, s->size_y, s->size_z,
+                s->sym_x ? "true" : "false", s->sym_y ? "true" : "false", s->sym_z ? "true" : "false",
+                s->goal == GOAL_BREEDER ? "fuel-use" : s->goal == GOAL_EFFICIENCY ? "efficiency" :
+                    s->goal == GOAL_IRRADIATION ? "irradiation" : "output",
+                s->overhaul_controllable ? "true" : "false", s->overhaul_fuel_count) < 0)
+            return -1;
+        for (int fuel = 0; fuel < s->overhaul_fuel_count; ++fuel) {
+            const OverhaulFuel *f = &s->overhaul_fuels[fuel];
+            if (fprintf(stream, "fuel_%d_efficiency = %.17g\\nfuel_%d_limit = %d\\n"
+                    "fuel_%d_criticality = %d\\nfuel_%d_heat = %d\\nfuel_%d_self_priming = %s\\n",
+                    fuel, f->efficiency, fuel, f->limit, fuel, f->criticality, fuel, f->heat,
+                    fuel, f->self_priming ? "true" : "false") < 0) return -1;
+        }
+        if (fprintf(stream, "source_cf252_limit = %d\\nsource_po_be_limit = %d\\n"
+                "source_ra_be_limit = %d\\n\\n[overhaul_limits]\\n",
+                s->overhaul_source_limit[0], s->overhaul_source_limit[1], s->overhaul_source_limit[2]) < 0)
+            return -1;
+        for (int tile = 0; tile < OV_AIR; ++tile)
+            if (fprintf(stream, "%s = %d\\n", overhaul_tile_name(tile), s->limit[tile]) < 0) return -1;
+        return ferror(stream) ? -1 : 0;
+    }
     static const char *const goals[] = {"power", "breeder", "efficiency"};
     if (fprintf(stream,
             "; FissionOpt interactive UI preferences. Edited by --ui.\n\n"
@@ -852,7 +879,7 @@ static void fmt_time(char *out, size_t n, double seconds) {
 }
 
 static Style tile_style(int tile) {
-    if (tile == TILE_AIR) return (Style){COL_ANSI(8), COL_DEFAULT, ATTR_DIM};
+    if (tile < 0 || tile >= TILE_AIR) return (Style){COL_ANSI(8), COL_DEFAULT, ATTR_DIM};
     const unsigned r = preview_rgb[tile][0], g = preview_rgb[tile][1], b = preview_rgb[tile][2];
     const unsigned lum = (299U * r + 587U * g + 114U * b) / 1000U;
     Style st = {lum > 140U ? COL_RGB(0, 0, 0) : COL_RGB(255, 255, 255), COL_RGB(r, g, b), 0};
@@ -920,6 +947,7 @@ typedef struct {
 } Ui;
 
 static const char *const goal_labels[] = {"power", "breeder", "efficiency"};
+static const char *const overhaul_goal_labels[] = {"output", "breeding", "efficiency", "irradiation"};
 static const char *const heur_labels[] = {"mlp", "sa", "mga", "tabu"};
 #define HB(h) (1U << (unsigned)(h))
 
@@ -970,14 +998,43 @@ static void build_rows(Ui *u) {
     add_field(u, S_CORE, "Size X (rows)", R_INT, TGT_SETTINGS, SO(size_x), 1, 999, 1, 0, "Minecraft X axis: rows across each horizontal layer.");
     add_field(u, S_CORE, "Size Y (height/layers)", R_INT, TGT_SETTINGS, SO(size_y), 1, 999, 1, 0, "Minecraft Y axis: vertical height, shown as separate layers.");
     add_field(u, S_CORE, "Size Z (columns)", R_INT, TGT_SETTINGS, SO(size_z), 1, 999, 1, 0, "Minecraft Z axis: columns across each horizontal layer.");
-    add_field(u, S_CORE, "Fuel preset", R_FUEL, TGT_SETTINGS, 0, 0, 0, 0, 0, "Left/Right cycles presets; Enter types a name such as e2e-lecm-247-oxide.");
-    add_field(u, S_CORE, "Fuel base power (RF/t)", R_DOUBLE, TGT_SETTINGS, SO(fuel_base_power), 1e-6, 1e12, 0, 0, "Base power from the fuel tooltip (not JEI).");
-    add_field(u, S_CORE, "Fuel base heat (H/t)", R_DOUBLE, TGT_SETTINGS, SO(fuel_base_heat), 1e-6, 1e12, 0, 0, "Base heat from the fuel tooltip (not JEI).");
-    add_field(u, S_CORE, "Goal", R_ENUM, TGT_SETTINGS, SO(goal), 0, 2, 1, 0, "Optimise average power, fuel use rate (breeding) or efficiency.");
-    u->rows[u->row_n - 1].labels = goal_labels;
-    u->rows[u->row_n - 1].label_count = 3;
-    add_field(u, S_CORE, "Active coolers accessible", R_BOOL, TGT_SETTINGS, SO(ensure_active_cooler_accessible), 0, 1, 1, 0, "Active coolers need a path of air / their own type to the casing.");
-    add_field(u, S_CORE, "Heat neutral only", R_BOOL, TGT_SETTINGS, SO(ensure_heat_neutral), 0, 1, 1, 0, "Reject designs whose heat production exceeds cooling.");
+    if (u->edit.algorithm == ALGORITHM_OVERHAUL) {
+        add_field(u, S_CORE, "Goal", R_ENUM, TGT_SETTINGS, SO(goal), 0, 3, 1, 0, "Overhaul objective: output, breeding, efficiency or irradiation.");
+        u->rows[u->row_n - 1].labels = overhaul_goal_labels;
+        u->rows[u->row_n - 1].label_count = 4;
+        add_field(u, S_CORE, "Controllable", R_BOOL, TGT_SETTINGS, SO(overhaul_controllable), 0, 1, 1, 0, "Require a design that can be turned off.");
+        add_field(u, S_CORE, "Fuel count", R_INT, TGT_SETTINGS, SO(overhaul_fuel_count), 1, FISSION_MAX_OVERHAUL_FUELS, 1, 0, "Number of configured Overhaul fuels; fuel 0 is editable below.");
+        for (int fuel = 0; fuel < FISSION_MAX_OVERHAUL_FUELS; ++fuel) {
+            char label[32];
+            const size_t base = SO(overhaul_fuels) + (size_t)fuel * sizeof(OverhaulFuel);
+            (void)snprintf(label, sizeof(label), "Fuel %d efficiency", fuel);
+            add_field(u, S_CORE, label, R_DOUBLE, TGT_SETTINGS, base + offsetof(OverhaulFuel, efficiency), 0.001, 1000, 0, 0, "Fuel efficiency multiplier (1.25 = 125%).");
+            (void)snprintf(label, sizeof(label), "Fuel %d limit", fuel);
+            add_field(u, S_CORE, label, R_INT, TGT_SETTINGS, base + offsetof(OverhaulFuel, limit), -1, 1000000, 1, 0, "Maximum number of this fuel cell; -1 = unlimited.");
+            u->rows[u->row_n - 1].unlimited = true;
+            (void)snprintf(label, sizeof(label), "Fuel %d criticality", fuel);
+            add_field(u, S_CORE, label, R_INT, TGT_SETTINGS, base + offsetof(OverhaulFuel, criticality), 1, 1000000, 1, 0, "Criticality threshold for this fuel.");
+            (void)snprintf(label, sizeof(label), "Fuel %d heat", fuel);
+            add_field(u, S_CORE, label, R_INT, TGT_SETTINGS, base + offsetof(OverhaulFuel, heat), 1, 1000000, 1, 0, "Heat generated by this fuel cell.");
+            (void)snprintf(label, sizeof(label), "Fuel %d self-priming", fuel);
+            add_field(u, S_CORE, label, R_BOOL, TGT_SETTINGS, base + offsetof(OverhaulFuel, self_priming), 0, 1, 1, 0, "Self-priming fuel cells do not require an external neutron source.");
+        }
+        static const char *const source_labels[] = {"Cf-252 limit", "Po-Be limit", "Ra-Be limit"};
+        for (int i = 0; i < FISSION_OVERHAUL_SOURCE_TYPES; ++i) {
+            add_field(u, S_CORE, source_labels[i], R_INT, TGT_SETTINGS,
+                SO(overhaul_source_limit) + (size_t)i * sizeof(int), -1, 1000000, 1, 0, "Maximum neutron sources; -1 = unlimited.");
+            u->rows[u->row_n - 1].unlimited = true;
+        }
+    } else {
+        add_field(u, S_CORE, "Fuel preset", R_FUEL, TGT_SETTINGS, 0, 0, 0, 0, 0, "Left/Right cycles presets; Enter types a name such as e2e-lecm-247-oxide.");
+        add_field(u, S_CORE, "Fuel base power (RF/t)", R_DOUBLE, TGT_SETTINGS, SO(fuel_base_power), 1e-6, 1e12, 0, 0, "Base power from the fuel tooltip (not JEI).");
+        add_field(u, S_CORE, "Fuel base heat (H/t)", R_DOUBLE, TGT_SETTINGS, SO(fuel_base_heat), 1e-6, 1e12, 0, 0, "Base heat from the fuel tooltip (not JEI).");
+        add_field(u, S_CORE, "Goal", R_ENUM, TGT_SETTINGS, SO(goal), 0, 2, 1, 0, "Optimise average power, fuel use rate (breeding) or efficiency.");
+        u->rows[u->row_n - 1].labels = goal_labels;
+        u->rows[u->row_n - 1].label_count = 3;
+        add_field(u, S_CORE, "Active coolers accessible", R_BOOL, TGT_SETTINGS, SO(ensure_active_cooler_accessible), 0, 1, 1, 0, "Active coolers need a path of air / their own type to the casing.");
+        add_field(u, S_CORE, "Heat neutral only", R_BOOL, TGT_SETTINGS, SO(ensure_heat_neutral), 0, 1, 1, 0, "Reject designs whose heat production exceeds cooling.");
+    }
     add_field(u, S_CORE, "Symmetry X (rows)", R_BOOL, TGT_SETTINGS, SO(sym_x), 0, 1, 1, 0, "Mirror mutations across the X row axis. Symmetry usually gives better reactors, faster.");
     add_field(u, S_CORE, "Symmetry Y (height)", R_BOOL, TGT_SETTINGS, SO(sym_y), 0, 1, 1, 0, "Mirror mutations across the vertical Y axis.");
     add_field(u, S_CORE, "Symmetry Z (columns)", R_BOOL, TGT_SETTINGS, SO(sym_z), 0, 1, 1, 0, "Mirror mutations across the Z column axis.");
@@ -1008,18 +1065,30 @@ static void build_rows(Ui *u) {
     add_field(u, S_HEUR, "Tabu min tenure", R_INT, TGT_SETTINGS, SO(tabu_min_tenure), 1, 1024, 1, HB(HEURISTIC_TABU), "Shortest randomised tabu tenure.");
     add_field(u, S_HEUR, "Tabu max tenure", R_INT, TGT_SETTINGS, SO(tabu_max_tenure), 1, 1024, 1, HB(HEURISTIC_TABU), "Longest randomised tabu tenure (>= min).");
 
-    add_section(u, S_COOL, "Cooling rates (H/t)");
-    add_field(u, S_COOL, "Cooling preset", R_COOL, TGT_SETTINGS, 0, 0, 0, 0, 0, "Left/Right cycles default, e2e, po3; individual rates can be edited below.");
-    for (int t = 0; t < TILE_CELL; ++t) {
-        add_field(u, S_COOL, preview_names[t], R_DOUBLE, TGT_SETTINGS, SO(cooling_rates) + (size_t)t * sizeof(double), 0, 1e12, 0, 0, "Cooling rate of this cooler in H/t.");
-        u->rows[u->row_n - 1].tile = t;
+    if (u->edit.algorithm == ALGORITHM_PRE_OVERHAUL) {
+        add_section(u, S_COOL, "Cooling rates (H/t)");
+        add_field(u, S_COOL, "Cooling preset", R_COOL, TGT_SETTINGS, 0, 0, 0, 0, 0, "Left/Right cycles default, e2e, po3; individual rates can be edited below.");
+        for (int t = 0; t < TILE_CELL; ++t) {
+            add_field(u, S_COOL, preview_names[t], R_DOUBLE, TGT_SETTINGS, SO(cooling_rates) + (size_t)t * sizeof(double), 0, 1e12, 0, 0, "Cooling rate of this cooler in H/t.");
+            u->rows[u->row_n - 1].tile = t;
+        }
     }
 
     add_section(u, S_LIMITS, "Block limits");
-    for (int t = 0; t < TILE_COUNT; ++t) {
-        add_field(u, S_LIMITS, preview_names[t], R_INT, TGT_SETTINGS, SO(limit) + (size_t)t * sizeof(int), -1, 1e9, 1, 0, "Max physical blocks: inf = unlimited, 0 = never used.");
-        u->rows[u->row_n - 1].tile = t;
-        u->rows[u->row_n - 1].unlimited = true;
+    if (u->edit.algorithm == ALGORITHM_OVERHAUL) {
+        for (int t = 0; t < OV_AIR; ++t) {
+            const char *name = overhaul_tile_name(t);
+            add_field(u, S_LIMITS, name ? name : "Block", R_INT, TGT_SETTINGS,
+                SO(limit) + (size_t)t * sizeof(int), -1, 1e9, 1, 0, "Maximum physical block count: inf = unlimited, 0 = disabled.");
+            u->rows[u->row_n - 1].tile = t;
+            u->rows[u->row_n - 1].unlimited = true;
+        }
+    } else {
+        for (int t = 0; t < TILE_COUNT; ++t) {
+            add_field(u, S_LIMITS, preview_names[t], R_INT, TGT_SETTINGS, SO(limit) + (size_t)t * sizeof(int), -1, 1e9, 1, 0, "Max physical blocks: inf = unlimited, 0 = never used.");
+            u->rows[u->row_n - 1].tile = t;
+            u->rows[u->row_n - 1].unlimited = true;
+        }
     }
 #undef SO
 #undef RO
@@ -1296,7 +1365,10 @@ static double objective_value(const Settings *s, const Evaluation *v, const char
     switch (s->goal) {
         case GOAL_BREEDER: *label = "Fuel use rate"; *unit = "x"; return v->avg_breed;
         case GOAL_EFFICIENCY: *label = "Efficiency"; *unit = "%"; return v->efficiency * 100.0;
-        default: *label = "Average power"; *unit = "RF/t"; return v->avg_power;
+        case GOAL_IRRADIATION: *label = "Irradiator flux"; *unit = "N"; return (double)v->irradiator_flux;
+        default: *label = s->algorithm == ALGORITHM_OVERHAUL ? "Output" : "Average power";
+            *unit = s->algorithm == ALGORITHM_OVERHAUL ? "mB/t" : "RF/t";
+            return v->avg_power;
     }
 }
 
@@ -1453,6 +1525,10 @@ static void action_save_json(Ui *u) {
         set_msg(u, true, "No design to export yet: start a run first.");
         return;
     }
+    if (u->run_settings->algorithm == ALGORITHM_OVERHAUL) {
+        set_msg(u, true, "Overhaul export is not available from the terminal UI yet.");
+        return;
+    }
     const Settings *s = u->run_settings;
     const int *state = u->opt->best.state;
     const size_t volume = (size_t)s->size_x * (size_t)s->size_y * (size_t)s->size_z;
@@ -1530,7 +1606,9 @@ static void draw_row(Ui *u, const Row *r, int x, int y, int w, bool sel) {
     }
     int lx = x + 1;
     if (r->tile >= 0) {
-        scr_text(s, lx, y, preview_codes[r->tile], tile_style(r->tile));
+        const char *code = u->edit.algorithm == ALGORITHM_OVERHAUL ? "OV " :
+            (r->tile >= 0 && r->tile <= TILE_AIR ? preview_codes[r->tile] : "?? ");
+        scr_text(s, lx, y, code, tile_style(r->tile));
         lx += 3;
     }
     if (r->kind == R_ACTION) {
@@ -1598,7 +1676,10 @@ static int draw_blocks(Screen *s, int x, int y, int w, int maxlines, const Block
         }
         if (line >= maxlines) return maxlines;
         if (draw) {
-            if (!is_casing) scr_text(s, x + cx, y + line, preview_codes[e[i].tile], tile_style(e[i].tile));
+            if (!is_casing) {
+                const char *code = e[i].tile >= 0 && e[i].tile <= TILE_AIR ? preview_codes[e[i].tile] : "OV ";
+                scr_text(s, x + cx, y + line, code, tile_style(e[i].tile));
+            }
             scr_text(s, x + cx + (is_casing ? 0 : 2), y + line, num, ST_NORMAL);
         }
         cx += ew + 2;
@@ -1631,8 +1712,19 @@ static void draw_layers(Ui *u, int x, int y, int w, int h, const Settings *s, co
         for (int row = 0; row < s->size_x && oy + 1 + row < y + h; ++row) {
             for (int column = 0; column < s->size_z && ox + column * 3 < x + w; ++column) {
                 int tile = state ? state[state_index(s, row, layer, column)] : TILE_AIR;
-                if (tile < 0 || tile > TILE_AIR) tile = TILE_AIR;
-                scr_text(sc, ox + column * 3, oy + 1 + row, preview_codes[tile], tile_style(tile));
+                if (tile < 0 || tile >= TILE_STORAGE_COUNT) tile = settings_tile_air(s);
+                if (s->algorithm == ALGORITHM_OVERHAUL) {
+                    char code[4] = "?? ";
+                    if (tile == settings_tile_air(s)) memcpy(code, ".. ", 3);
+                    else if (tile < OV_CELL_BASE) {
+                        const char *name = overhaul_tile_name(tile);
+                        if (name && name[0]) { code[0] = name[0]; code[1] = name[1] ? name[1] : ' '; }
+                    } else { code[0] = 'F'; code[1] = (char)('0' + ((tile - OV_CELL_BASE) / 4) % 10); }
+                    scr_text(sc, ox + column * 3, oy + 1 + row, code, tile_style(-1));
+                } else {
+                    if (tile < 0 || tile > TILE_AIR) tile = TILE_AIR;
+                    scr_text(sc, ox + column * 3, oy + 1 + row, preview_codes[tile], tile_style(tile));
+                }
             }
         }
     }
@@ -1870,7 +1962,9 @@ static void draw_all(Ui *u) {
     }
     const double now = monotonic_seconds();
     scr_fill(s, 0, 0, cols, 1, ST_TITLE);
-    scr_text(s, 1, 0, "FissionOpt - pre-overhaul NuclearCraft reactor optimizer", ST_TITLE);
+    scr_text(s, 1, 0, u->edit.algorithm == ALGORITHM_OVERHAUL ?
+        "FissionOpt - NuclearCraft: Overhauled reactor optimizer" :
+        "FissionOpt - pre-overhaul NuclearCraft reactor optimizer", ST_TITLE);
     char badge[64];
     switch (u->state) {
         case RUN_RUNNING: (void)snprintf(badge, sizeof(badge), "RUNNING %s", heuristic_name(u->opt->heuristic)); break;

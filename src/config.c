@@ -411,28 +411,46 @@ void print_ini_template(FILE *stream) {
         "active_lapis = 2800\nactive_diamond = 7000\nactive_helium = 6600\nactive_enderium = 5400\nactive_cryotheum = 6400\n"
         "active_iron = 2400\nactive_emerald = 3600\nactive_copper = 2600\nactive_tin = 3000\nactive_magnesium = 3600\n\n",
         stream);
+
+}
+
+
+void print_ini_template_for_algorithm(FILE *stream, Algorithm algorithm) {
+    if (algorithm != ALGORITHM_OVERHAUL) {
+        print_ini_template(stream);
+        return;
+    }
     (void)fputs(
-        "; Used when algorithm = overhaul. The built-in TBU example is 125% efficiency, 234 criticality, 40 heat.\n"
+        "; NuclearCraft: Overhauled fission interior ruleset.\n"
+        "; Fuel efficiency is a multiplier (1.25 = 125%); heat and criticality are per fuel.\n"
+        "; Source types: Cf-252, Po-Be and Ra-Be. -1 means unlimited.\n\n"
+        "[core]\n"
+        "algorithm = overhaul\n"
+        "size_x = 7\nsize_y = 7\nsize_z = 7\n"
+        "; Mirror mutations across each interior axis.\n"
+        "sym_x = true\nsym_y = true\nsym_z = true\n\n"
         "[overhaul]\n"
+        "; Objective: output, fuel-use, efficiency, or irradiation.\n"
+        "goal = output\n"
+        "; Require a reactor that can be shut down.\n"
+        "controllable = false\n"
         "fuel_count = 1\n"
         "fuel_0_efficiency = 1.25\n"
         "fuel_0_limit = -1\n"
         "fuel_0_criticality = 234\n"
         "fuel_0_heat = 40\n"
         "fuel_0_self_priming = false\n"
-        "source_cf252_limit = -1\nsource_po_be_limit = 0\nsource_ra_be_limit = 0\n"
-        "controllable = false\n"
-        "goal = output\n\n"
+        "source_cf252_limit = -1\nsource_po_be_limit = 0\nsource_ra_be_limit = 0\n\n"
         "[overhaul_limits]\n"
-        "; Heat sinks, moderators, reflectors, shields, irradiators and conductors. -1 means unlimited.\n"
+        "; Overhaul heat sinks, moderators, reflectors, shields, irradiators and conductors.\n"
+        "; -1 = unlimited, 0 = disabled.\n"
         "water = -1\niron = -1\nredstone = -1\nquartz = -1\nobsidian = -1\nnether_brick = -1\n"
         "glowstone = -1\nlapis = -1\ngold = -1\nprismarine = -1\nsea_lantern = -1\nend_stone = -1\n"
         "purpur = -1\ndiamond = -1\nemerald = -1\ncopper = -1\ntin = -1\nlead = -1\nboron = -1\n"
         "lithium = -1\nmagnesium = -1\nmanganese = -1\naluminum = -1\nsilver = -1\nfluorite = -1\n"
         "villiaumite = -1\ncobalt = -1\narsenic = -1\nniobium = -1\nhelium = -1\nenderium = -1\nchromium = -1\n"
         "moderator_1 = -1\nmoderator_2 = -1\nmoderator_3 = -1\nreflector_1 = -1\nreflector_2 = -1\n"
-        "shield = -1\nirradiator = -1\nconductor = -1\n",
-        stream);
+        "shield = -1\nirradiator = -1\nconductor = -1\n", stream);
 }
 
 int load_ini_file_for_algorithm(const char *path, Settings *settings,
