@@ -1,7 +1,5 @@
 #include "evaluator_internal.h"
 #include "evaluation.h"
-#include "settings.h"
-#include "tile.h"
 
 #include <math.h>
 #include <stdio.h>
