@@ -171,6 +171,12 @@ with `--gpu`, using the small benchmark configuration. Each run has a 600-second
 timeout and a 1024 MiB RSS cap. Logs and checkpoints are written to
 `benchmark-results/`; set `BENCHMARK_SEED` to choose the seed.
 
+`make benchmark OVERHAUL=1` (and the other `benchmark-*` targets) runs the same
+strategies with `--algorithm overhaul` on the Overhaul configurations in
+`benchmarks/overhaul/` (`small`, `medium`, `large`, `other`; same interior sizes as
+the pre-overhaul files). Logs and checkpoints go to `benchmark-results/overhaul/`.
+Overhaul always uses the CPU evaluator, so the `--gpu` targets run on the CPU.
+
 ## Windows cross-compilation
 
 On Arch Linux, install MinGW-w64 and build with:

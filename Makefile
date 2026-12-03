@@ -12,18 +12,20 @@ WINDOWS_CFLAGS   ?= -std=c23 -MMD -MP -g $(WINDOWS_OPT)
 WINDOWS_LDFLAGS  ?=
 WINDOWS_LDLIBS   ?= -lm -lpsapi
 
-BENCHMARK_DIR ?= benchmark-results
-BENCHMARKS ?= benchmarks
-SMALL_BM ?= $(BENCHMARKS)/small.ini
-MEDIUM_BM ?= $(BENCHMARKS)/medium.ini
-LARGE_BM ?= $(BENCHMARKS)/large.ini
-
 OVERHAUL ?= 0
 ifeq ($(OVERHAUL),1)
 	ALGORITHM := --algorithm overhaul
+	BENCHMARKS ?= benchmarks/overhaul
+	BENCHMARK_DIR ?= benchmark-results/overhaul
 else
 	ALGORITHM :=
+	BENCHMARKS ?= benchmarks
+	BENCHMARK_DIR ?= benchmark-results
 endif
+
+SMALL_BM ?= $(BENCHMARKS)/small.ini
+MEDIUM_BM ?= $(BENCHMARKS)/medium.ini
+LARGE_BM ?= $(BENCHMARKS)/large.ini
 
 BENCHMARK_SEED ?= 54321
 
