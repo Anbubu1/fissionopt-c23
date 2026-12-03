@@ -1,5 +1,4 @@
 #include "fission.h"
-#include "platform.h"
 
 #include "ini.h"
 
