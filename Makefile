@@ -18,6 +18,13 @@ SMALL_BM ?= $(BENCHMARKS)/small.ini
 MEDIUM_BM ?= $(BENCHMARKS)/medium.ini
 LARGE_BM ?= $(BENCHMARKS)/large.ini
 
+OVERHAUL ?= 0
+ifeq ($(OVERHAUL),1)
+	ALGORITHM := --algorithm overhaul
+else
+	ALGORITHM :=
+endif
+
 BENCHMARK_SEED ?= 54321
 
 DEPS_DIR := deps
@@ -110,49 +117,51 @@ clean:
 # Each process stops at the first of the 600-second timeout or 1024 MiB RSS cap.
 .PHONY: benchmark benchmark-mlp benchmark-sa benchmark-mga benchmark-tabu benchmark-mlp-gpu benchmark-sa-gpu benchmark-mga-gpu benchmark-tabu-gpu benchmark-cpu-sizes benchmark-cpu-small benchmark-cpu-medium benchmark-cpu-large benchmark-gpu-sizes benchmark-gpu-small benchmark-gpu-medium benchmark-gpu-large
 
-benchmark: benchmark-mlp benchmark-sa benchmark-mga benchmark-tabu \
-	benchmark-mlp-gpu benchmark-sa-gpu benchmark-mga-gpu benchmark-tabu-gpu
-	@echo "All benchmarks complete. Results: $(BENCHMARK_DIR)/*.log"
+benchmark: benchmark-mlp benchmark-sa benchmark-mga benchmark-tabu
+	@echo "All CPU benchmarks complete. Results: $(BENCHMARK_DIR)/*.log"
+
+benchmark-gpu: benchmark-mlp-gpu benchmark-sa-gpu benchmark-mga-gpu benchmark-tabu-gpu
+	@echo "All GPU benchmarks complete. Results: $(BENCHMARK_DIR)/*.log"
 
 benchmark-mlp: $(TARGET) $(SMALL_BM)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking MLP"
-	@./$(TARGET) --ini $(SMALL_BM) --heuristic mlp --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/mlp.state >$(BENCHMARK_DIR)/mlp.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/mlp.log; exit $$status; }
+	@./$(TARGET) --ini $(SMALL_BM) $(ALGORITHM) --heuristic mlp --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/mlp.state >$(BENCHMARK_DIR)/mlp.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/mlp.log; exit $$status; }
 
 benchmark-sa: $(TARGET) $(SMALL_BM)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking SA"
-	@./$(TARGET) --ini $(SMALL_BM) --heuristic sa --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/sa.state >$(BENCHMARK_DIR)/sa.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/sa.log; exit $$status; }
+	@./$(TARGET) --ini $(SMALL_BM) $(ALGORITHM) --heuristic sa --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/sa.state >$(BENCHMARK_DIR)/sa.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/sa.log; exit $$status; }
 
 benchmark-mga: $(TARGET) $(SMALL_BM)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking MGA"
-	@./$(TARGET) --ini $(SMALL_BM) --heuristic mga --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/mga.state >$(BENCHMARK_DIR)/mga.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/mga.log; exit $$status; }
+	@./$(TARGET) --ini $(SMALL_BM) $(ALGORITHM) --heuristic mga --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/mga.state >$(BENCHMARK_DIR)/mga.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/mga.log; exit $$status; }
 
 benchmark-tabu: $(TARGET) $(SMALL_BM)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking Tabu Search"
-	@./$(TARGET) --ini $(SMALL_BM) --heuristic tabu --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/tabu.state >$(BENCHMARK_DIR)/tabu.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu.log; exit $$status; }
+	@./$(TARGET) --ini $(SMALL_BM) $(ALGORITHM) --heuristic tabu --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/tabu.state >$(BENCHMARK_DIR)/tabu.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu.log; exit $$status; }
 
 benchmark-mlp-gpu: $(TARGET) $(SMALL_BM)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking MLP (--gpu)"
-	@./$(TARGET) --ini $(SMALL_BM) --heuristic mlp --gpu --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/mlp-gpu.state >$(BENCHMARK_DIR)/mlp-gpu.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/mlp-gpu.log; exit $$status; }
+	@./$(TARGET) --ini $(SMALL_BM) $(ALGORITHM) --heuristic mlp --gpu --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/mlp-gpu.state >$(BENCHMARK_DIR)/mlp-gpu.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/mlp-gpu.log; exit $$status; }
 
 benchmark-sa-gpu: $(TARGET) $(SMALL_BM)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking SA (--gpu)"
-	@./$(TARGET) --ini $(SMALL_BM) --heuristic sa --gpu --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/sa-gpu.state >$(BENCHMARK_DIR)/sa-gpu.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/sa-gpu.log; exit $$status; }
+	@./$(TARGET) --ini $(SMALL_BM) $(ALGORITHM) --heuristic sa --gpu --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/sa-gpu.state >$(BENCHMARK_DIR)/sa-gpu.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/sa-gpu.log; exit $$status; }
 
 benchmark-mga-gpu: $(TARGET) $(SMALL_BM)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking MGA (--gpu)"
-	@./$(TARGET) --ini $(SMALL_BM) --heuristic mga --gpu --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/mga-gpu.state >$(BENCHMARK_DIR)/mga-gpu.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/mga-gpu.log; exit $$status; }
+	@./$(TARGET) --ini $(SMALL_BM) $(ALGORITHM) --heuristic mga --gpu --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/mga-gpu.state >$(BENCHMARK_DIR)/mga-gpu.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/mga-gpu.log; exit $$status; }
 
 benchmark-tabu-gpu: $(TARGET) $(SMALL_BM)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking Tabu Search (--gpu)"
-	@./$(TARGET) --ini $(SMALL_BM) --heuristic tabu --gpu --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/tabu-gpu.state >$(BENCHMARK_DIR)/tabu-gpu.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu-gpu.log; exit $$status; }
+	@./$(TARGET) --ini $(SMALL_BM) $(ALGORITHM) --heuristic tabu --gpu --seed $(BENCHMARK_SEED) --timeout 600 --oom 1024 --state $(BENCHMARK_DIR)/tabu-gpu.state >$(BENCHMARK_DIR)/tabu-gpu.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu-gpu.log; exit $$status; }
 
 benchmark-cpu-sizes: benchmark-cpu-small benchmark-cpu-medium benchmark-cpu-large
 	@echo "All CPU benchmarks complete. Results: $(BENCHMARK_DIR)/*.log"
@@ -163,29 +172,29 @@ benchmark-gpu-sizes: benchmark-gpu-small benchmark-gpu-medium benchmark-gpu-larg
 benchmark-cpu-small: $(TARGET) $(SMALL_BM)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking CPU With Tabu Search and Small Benchmark"
-	@./$(TARGET) --ini $(SMALL_BM) --heuristic tabu --seed $(BENCHMARK_SEED) --timeout 60 --oom 1024 --state $(BENCHMARK_DIR)/tabu-cpu-small.state >$(BENCHMARK_DIR)/tabu-cpu-small.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu-cpu-small.log; exit $$status; }
+	@./$(TARGET) --ini $(SMALL_BM) $(ALGORITHM) --heuristic tabu --seed $(BENCHMARK_SEED) --timeout 60 --oom 1024 --state $(BENCHMARK_DIR)/tabu-cpu-small.state >$(BENCHMARK_DIR)/tabu-cpu-small.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu-cpu-small.log; exit $$status; }
 
 benchmark-cpu-medium: $(TARGET) $(MEDIUM_BM)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking CPU With Tabu Search and Medium Benchmark"
-	@./$(TARGET) --ini $(MEDIUM_BM) --heuristic tabu --seed $(BENCHMARK_SEED) --timeout 60 --oom 1024 --state $(BENCHMARK_DIR)/tabu-cpu-medium.state >$(BENCHMARK_DIR)/tabu-cpu-medium.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu-cpu-medium.log; exit $$status; }
+	@./$(TARGET) --ini $(MEDIUM_BM) $(ALGORITHM) --heuristic tabu --seed $(BENCHMARK_SEED) --timeout 60 --oom 1024 --state $(BENCHMARK_DIR)/tabu-cpu-medium.state >$(BENCHMARK_DIR)/tabu-cpu-medium.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu-cpu-medium.log; exit $$status; }
 
 benchmark-cpu-large: $(TARGET) $(LARGE_BM)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking CPU With Tabu Search and Large Benchmark"
-	@./$(TARGET) --ini $(LARGE_BM) --heuristic tabu --seed $(BENCHMARK_SEED) --timeout 60 --oom 1024 --state $(BENCHMARK_DIR)/tabu-cpu-large.state >$(BENCHMARK_DIR)/tabu-cpu-large.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu-cpu-large.log; exit $$status; }
+	@./$(TARGET) --ini $(LARGE_BM) $(ALGORITHM) --heuristic tabu --seed $(BENCHMARK_SEED) --timeout 60 --oom 1024 --state $(BENCHMARK_DIR)/tabu-cpu-large.state >$(BENCHMARK_DIR)/tabu-cpu-large.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu-cpu-large.log; exit $$status; }
 
 benchmark-gpu-small: $(TARGET) $(SMALL_BM)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking GPU With Tabu Search and Small Benchmark"
-	@./$(TARGET) --ini $(SMALL_BM) --gpu --heuristic tabu --seed $(BENCHMARK_SEED) --timeout 60 --oom 1024 --state $(BENCHMARK_DIR)/tabu-gpu-small.state >$(BENCHMARK_DIR)/tabu-gpu-small.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu-gpu-small.log; exit $$status; }
+	@./$(TARGET) --ini $(SMALL_BM) $(ALGORITHM) --gpu --heuristic tabu --seed $(BENCHMARK_SEED) --timeout 60 --oom 1024 --state $(BENCHMARK_DIR)/tabu-gpu-small.state >$(BENCHMARK_DIR)/tabu-gpu-small.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu-gpu-small.log; exit $$status; }
 
 benchmark-gpu-medium: $(TARGET) $(MEDIUM_BM)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking GPU With Tabu Search and Medium Benchmark"
-	@./$(TARGET) --ini $(MEDIUM_BM) --gpu --heuristic tabu --seed $(BENCHMARK_SEED) --timeout 60 --oom 1024 --state $(BENCHMARK_DIR)/tabu-gpu-medium.state >$(BENCHMARK_DIR)/tabu-gpu-medium.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu-gpu-medium.log; exit $$status; }
+	@./$(TARGET) --ini $(MEDIUM_BM) $(ALGORITHM) --gpu --heuristic tabu --seed $(BENCHMARK_SEED) --timeout 60 --oom 1024 --state $(BENCHMARK_DIR)/tabu-gpu-medium.state >$(BENCHMARK_DIR)/tabu-gpu-medium.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu-gpu-medium.log; exit $$status; }
 
 benchmark-gpu-large: $(TARGET) $(LARGE_BM)
 	@mkdir -p $(BENCHMARK_DIR)
 	@echo "Benchmarking GPU With Tabu Search and Large Benchmark"
-	@./$(TARGET) --ini $(LARGE_BM) --gpu --heuristic tabu --seed $(BENCHMARK_SEED) --timeout 60 --oom 1024 --state $(BENCHMARK_DIR)/tabu-gpu-large.state >$(BENCHMARK_DIR)/tabu-gpu-large.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu-gpu-large.log; exit $$status; }
+	@./$(TARGET) --ini $(LARGE_BM) $(ALGORITHM) --gpu --heuristic tabu --seed $(BENCHMARK_SEED) --timeout 60 --oom 1024 --state $(BENCHMARK_DIR)/tabu-gpu-large.state >$(BENCHMARK_DIR)/tabu-gpu-large.log 2>&1 || { status=$$?; cat $(BENCHMARK_DIR)/tabu-gpu-large.log; exit $$status; }
