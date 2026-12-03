@@ -1,4 +1,5 @@
-#include "fission.h"
+#include "config_internal.h"
+#include "tile.h"
 
 #include <errno.h>
 #include <math.h>

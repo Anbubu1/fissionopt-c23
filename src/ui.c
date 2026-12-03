@@ -1,5 +1,9 @@
 #include "ui.h"
+#include "checkpoint.h"
+#include "config.h"
+#include "tile.h"
 #include "platform.h"
+#include "runtime.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -14,7 +18,7 @@
 #include <termios.h>
 #endif
 
-static_assert(sizeof(Heuristic) == sizeof(int), "Heuristic must be int-sized");
+
 
 #define HIST_CAP 512
 #define MAX_ROWS 256
@@ -887,7 +891,8 @@ static void fmt_time(char *out, size_t n, double seconds) {
 
 static Style tile_style(int tile) {
     if (tile < 0 || tile >= TILE_AIR) return (Style){COL_ANSI(8), COL_DEFAULT, ATTR_DIM};
-    const unsigned r = preview_rgb[tile][0], g = preview_rgb[tile][1], b = preview_rgb[tile][2];
+    const unsigned char *rgb = pre_overhaul_tile_rgb(tile);
+    const unsigned r = rgb[0], g = rgb[1], b = rgb[2];
     const unsigned lum = (299U * r + 587U * g + 114U * b) / 1000U;
     Style st = {lum > 140U ? COL_RGB(0, 0, 0) : COL_RGB(255, 255, 255), COL_RGB(r, g, b), 0};
     if (tile >= TILE_ACTIVE_BASE && tile < TILE_CELL) st.attr = ATTR_BOLD | ATTR_UL;
@@ -997,7 +1002,7 @@ static void set_msg(Ui *u, bool err, const char *fmt, ...) {
     (void)vsnprintf(u->msg, sizeof(u->msg), fmt, ap);
     va_end(ap);
     u->msg_err = err;
-    u->msg_until = monotonic_seconds() + MSG_SECONDS;
+    u->msg_until = runtime_monotonic_seconds() + MSG_SECONDS;
     u->dirty = true;
 }
 
@@ -1115,7 +1120,7 @@ static void build_rows(Ui *u) {
         add_section(u, S_COOL, "Cooling rates (H/t)");
         add_field(u, S_COOL, "Cooling preset", R_COOL, TGT_SETTINGS, 0, 0, 0, 0, 0, "Left/Right cycles default, e2e, po3; individual rates can be edited below.");
         for (int t = 0; t < TILE_CELL; ++t) {
-            add_field(u, S_COOL, preview_names[t], R_DOUBLE, TGT_SETTINGS, SO(cooling_rates) + (size_t)t * sizeof(double), 0, 1e12, 0, 0, "Cooling rate of this cooler in H/t.");
+            add_field(u, S_COOL, pre_overhaul_tile_display_name(t), R_DOUBLE, TGT_SETTINGS, SO(cooling_rates) + (size_t)t * sizeof(double), 0, 1e12, 0, 0, "Cooling rate of this cooler in H/t.");
             u->rows[u->row_n - 1].tile = t;
         }
     }
@@ -1131,7 +1136,7 @@ static void build_rows(Ui *u) {
         }
     } else {
         for (int t = 0; t < TILE_COUNT; ++t) {
-            add_field(u, S_LIMITS, preview_names[t], R_INT, TGT_SETTINGS, SO(limit) + (size_t)t * sizeof(int), -1, 1e9, 1, 0, "Max physical blocks: inf = unlimited, 0 = never used.");
+            add_field(u, S_LIMITS, pre_overhaul_tile_display_name(t), R_INT, TGT_SETTINGS, SO(limit) + (size_t)t * sizeof(int), -1, 1e9, 1, 0, "Max physical blocks: inf = unlimited, 0 = never used.");
             u->rows[u->row_n - 1].tile = t;
             u->rows[u->row_n - 1].unlimited = true;
         }
@@ -1650,14 +1655,18 @@ static double objective_value(const Settings *s, const Evaluation *v, const char
         case GOAL_BREEDER: *label = "Fuel use rate"; *unit = "x"; return v->avg_breed;
         case GOAL_EFFICIENCY: *label = "Efficiency"; *unit = "%"; return v->efficiency * 100.0;
         case GOAL_IRRADIATION: *label = "Irradiator flux"; *unit = "N"; return (double)v->irradiator_flux;
-        default: *label = s->algorithm == ALGORITHM_OVERHAUL ? "Output" : "Average power";
+        case GOAL_POWER:
+            *label = s->algorithm == ALGORITHM_OVERHAUL ? "Output" : "Average power";
             *unit = s->algorithm == ALGORITHM_OVERHAUL ? "mB/t" : "RF/t";
             return v->avg_power;
     }
+    *label = "Unknown objective";
+    *unit = "";
+    return 0.0;
 }
 
 static double elapsed_now(const Ui *u) {
-    return u->state == RUN_RUNNING ? u->elapsed + (monotonic_seconds() - u->seg_start) : u->elapsed;
+    return u->state == RUN_RUNNING ? u->elapsed + (runtime_monotonic_seconds() - u->seg_start) : u->elapsed;
 }
 
 static void history_reset(Ui *u) {
@@ -1666,8 +1675,8 @@ static void history_reset(Ui *u) {
     u->hist_next = 0.0;
     u->last_loss = NAN;
     u->eps = 0.0;
-    u->eps_time = monotonic_seconds();
-    u->eps_evals = u->opt_alive ? u->opt->total_evaluations : 0U;
+    u->eps_time = runtime_monotonic_seconds();
+    u->eps_evals = u->opt_alive ? opt_get_status(u->opt).total_evaluations : 0U;
 }
 
 static void history_sample(Ui *u) {
@@ -1680,16 +1689,18 @@ static void history_sample(Ui *u) {
         u->hist_n = HIST_CAP / 2;
         u->hist_dt *= 2.0;
     }
-    u->hist[u->hist_n++] = objective_value(u->run_settings, &u->opt->best.value, &l, &un);
+    const OptStatus status = opt_get_status(u->opt);
+    u->hist[u->hist_n++] = objective_value(u->run_settings, &status.best->value, &l, &un);
     u->hist_next = t + u->hist_dt;
 }
 
 static void eps_update(Ui *u) {
-    const double now = monotonic_seconds();
+    const double now = runtime_monotonic_seconds();
     if (now - u->eps_time < 0.5) return;
-    u->eps = (double)(u->opt->total_evaluations - u->eps_evals) / (now - u->eps_time);
+    const uint64_t evaluations = opt_get_status(u->opt).total_evaluations;
+    u->eps = (double)(evaluations - u->eps_evals) / (now - u->eps_time);
     u->eps_time = now;
-    u->eps_evals = u->opt->total_evaluations;
+    u->eps_evals = evaluations;
 }
 
 static void save_checkpoint(Ui *u) {
@@ -1703,7 +1714,7 @@ static void save_checkpoint(Ui *u) {
 }
 
 static void finish_run(Ui *u, const char *reason, int status) {
-    if (u->state == RUN_RUNNING) u->elapsed += monotonic_seconds() - u->seg_start;
+    if (u->state == RUN_RUNNING) u->elapsed += runtime_monotonic_seconds() - u->seg_start;
     u->state = RUN_DONE;
     u->done_reason = reason;
     if (status) u->exit_status = status;
@@ -1728,7 +1739,8 @@ static void start_run(Ui *u) {
     }
     *u->run_settings = u->edit;
     char gerr[256] = "";
-    if (opt_init_heuristic_with_gpu(u->opt, u->run_settings, u->run.seed, u->run.heuristic, u->run.use_gpu, gerr, sizeof(gerr))) {
+    if (opt_init_heuristic_with_gpu(&u->opt, u->run_settings, u->run.seed,
+            u->run.heuristic, u->run.use_gpu, gerr, sizeof(gerr))) {
         u->state = RUN_IDLE;
         set_msg(u, true, "Failed to initialise the optimizer (check the settings and available memory).");
         return;
@@ -1737,7 +1749,7 @@ static void start_run(Ui *u) {
     u->ck_saved = false;
     u->done_reason = nullptr;
     u->elapsed = 0.0;
-    u->seg_start = monotonic_seconds();
+    u->seg_start = runtime_monotonic_seconds();
     u->state = RUN_RUNNING;
     u->layer_page = 0;
     u->view = 1;
@@ -1748,14 +1760,14 @@ static void start_run(Ui *u) {
 
 static void pause_toggle(Ui *u) {
     if (u->state == RUN_RUNNING) {
-        u->elapsed += monotonic_seconds() - u->seg_start;
+        u->elapsed += runtime_monotonic_seconds() - u->seg_start;
         u->state = RUN_PAUSED;
         set_msg(u, false, "Paused. Press r to resume, s to stop.");
     } else if (u->state == RUN_PAUSED) {
-        u->seg_start = monotonic_seconds();
+        u->seg_start = runtime_monotonic_seconds();
         u->state = RUN_RUNNING;
         u->eps_time = u->seg_start;
-        u->eps_evals = u->opt->total_evaluations;
+        u->eps_evals = opt_get_status(u->opt).total_evaluations;
         set_msg(u, false, "Resumed.");
     }
     u->dirty = true;
@@ -1770,16 +1782,16 @@ static void continue_run(Ui *u) {
         set_msg(u, true, "The timeout is already reached: raise it (or set it to off) before continuing.");
         return;
     }
-    if (u->run.oom_mib > 0.0 && current_rss_mib() >= u->run.oom_mib) {
+    if (u->run.oom_mib > 0.0 && runtime_current_rss_mib() >= u->run.oom_mib) {
         set_msg(u, true, "The RSS cap is already reached: raise it (or set it to off) before continuing.");
         return;
     }
     u->state = RUN_RUNNING;
     u->ck_saved = false;
     u->done_reason = nullptr;
-    u->seg_start = monotonic_seconds();
+    u->seg_start = runtime_monotonic_seconds();
     u->eps_time = u->seg_start;
-    u->eps_evals = u->opt->total_evaluations;
+    u->eps_evals = opt_get_status(u->opt).total_evaluations;
     u->view = 1;
     set_msg(u, false, "Continuing the finished run (raise timeout / RSS cap if they were the stop reason).");
 }
@@ -1814,7 +1826,8 @@ static void action_save_json(Ui *u) {
         return;
     }
     const Settings *s = u->run_settings;
-    const int *state = u->opt->best.state;
+    const OptStatus status = opt_get_status(u->opt);
+    const int *state = status.best->state;
     const size_t volume = (size_t)s->size_x * (size_t)s->size_y * (size_t)s->size_z;
     size_t blocks = 0;
     for (size_t i = 0; i < volume; ++i) if (state[i] != TILE_AIR) ++blocks;
@@ -1854,7 +1867,7 @@ static void action_save_json(Ui *u) {
 }
 
 static void run_slice(Ui *u) {
-    const double slice_start = monotonic_seconds();
+    const double slice_start = runtime_monotonic_seconds();
     for (;;) {
         double loss = NAN;
         if (opt_step(u->opt, &loss)) {
@@ -1862,13 +1875,13 @@ static void run_slice(Ui *u) {
             return;
         }
         if (isfinite(loss)) u->last_loss = loss;
-        const double now = monotonic_seconds();
+        const double now = runtime_monotonic_seconds();
         if (*u->env->stop_signal) return;
         if (u->run.timeout_seconds > 0.0 && u->elapsed + (now - u->seg_start) >= u->run.timeout_seconds) {
             finish_run(u, "timeout", 0);
             return;
         }
-        if (u->run.oom_mib > 0.0 && current_rss_mib() >= u->run.oom_mib) {
+        if (u->run.oom_mib > 0.0 && runtime_current_rss_mib() >= u->run.oom_mib) {
             finish_run(u, "OOM limit", 0);
             return;
         }
@@ -1898,7 +1911,7 @@ static void draw_row(Ui *u, const Row *r, int x, int y, int w, bool sel) {
         const bool overhaul = u->edit.algorithm == ALGORITHM_OVERHAUL;
         char code_buf[4] = {0};
         const char *code = overhaul ? overhaul_ui_code(r->tile, code_buf) :
-            (r->tile >= 0 && r->tile <= TILE_AIR ? preview_codes[r->tile] : "?? ");
+            (r->tile >= 0 && r->tile <= TILE_AIR ? pre_overhaul_tile_code(r->tile) : "?? ");
         scr_text(s, lx, y, code, overhaul ? overhaul_tile_style(r->tile) : tile_style(r->tile));
         lx += 3;
     }
@@ -2018,7 +2031,7 @@ static int draw_blocks(Screen *s, const Settings *settings, int x, int y, int w,
                 const bool overhaul = settings->algorithm == ALGORITHM_OVERHAUL;
                 char code_buf[4] = {0};
                 const char *code = overhaul ? overhaul_ui_code(e[i].tile, code_buf) :
-                    (e[i].tile >= 0 && e[i].tile <= TILE_AIR ? preview_codes[e[i].tile] : "?? ");
+                    (e[i].tile >= 0 && e[i].tile <= TILE_AIR ? pre_overhaul_tile_code(e[i].tile) : "?? ");
                 scr_text(s, x + cx, y + line, code,
                     overhaul ? overhaul_tile_style(e[i].tile) : tile_style(e[i].tile));
             }
@@ -2062,7 +2075,7 @@ static void draw_layers(Ui *u, int x, int y, int w, int h, const Settings *s, co
                         overhaul_tile_style(tile));
                 } else {
                     if (tile < 0 || tile > TILE_AIR) tile = TILE_AIR;
-                    scr_text(sc, ox + column * 3, oy + 1 + row, preview_codes[tile], tile_style(tile));
+                    scr_text(sc, ox + column * 3, oy + 1 + row, pre_overhaul_tile_code(tile), tile_style(tile));
                 }
             }
         }
@@ -2108,8 +2121,9 @@ static void draw_preview(Ui *u, int px, int py, int pw, int ph) {
     const int x = px + 1, y = py + 1, w = pw - 2, h = ph - 2;
     scr_clip(sc, x, y, w, h);
     const Settings *s = u->opt_alive ? u->run_settings : &u->edit;
-    const Evaluation *v = u->opt_alive ? &u->opt->best.value : nullptr;
-    const int *state = u->opt_alive ? u->opt->best.state : nullptr;
+    const OptStatus status = u->opt_alive ? opt_get_status(u->opt) : (OptStatus){};
+    const Evaluation *v = status.best ? &status.best->value : nullptr;
+    const int *state = status.best ? status.best->state : nullptr;
     const size_t volume = (size_t)s->size_x * (size_t)s->size_y * (size_t)s->size_z;
 
     size_t counts[TILE_AIR + 1] = {0};
@@ -2172,7 +2186,8 @@ static void draw_preview(Ui *u, int px, int py, int pw, int ph) {
     }
     yy += mrows + 1;
 
-    const bool mlp = u->opt_alive && u->opt->heuristic == HEURISTIC_MLP && u->opt->net;
+    const bool mlp = u->opt_alive && status.heuristic == HEURISTIC_MLP &&
+        status.neural_net_enabled;
     const int want_layers = s->size_x + 2;
     bool sb = n_entries > 0 || total > 0, ss = u->opt_alive, sp = true;
     int block_lines = 0, spark_lines = mlp ? 2 : 1;
@@ -2187,35 +2202,44 @@ static void draw_preview(Ui *u, int px, int py, int pw, int ph) {
 
     if (sp) {
         if (u->opt_alive) {
-            const Opt *o = u->opt;
             char a[32], b[32], c[32], tm[32];
-            fmt_group(a, sizeof(a), (double)o->total_steps, 0);
-            fmt_group(b, sizeof(b), (double)o->total_evaluations, 0);
+            fmt_group(a, sizeof(a), (double)status.total_steps, 0);
+            fmt_group(b, sizeof(b), (double)status.total_evaluations, 0);
             fmt_si(c, sizeof(c), u->eps);
             fmt_time(tm, sizeof(tm), elapsed_now(u));
-            scr_printf(sc, x, yy, ST_NORMAL, "%s  step %s  evals %s (%s/s)", heuristic_name(o->heuristic), a, b, c);
-            if (u->rss_time + 0.5 < monotonic_seconds()) {
-                u->rss = current_rss_mib();
-                u->rss_time = monotonic_seconds();
+            scr_printf(sc, x, yy, ST_NORMAL, "%s  step %s  evals %s (%s/s)",
+                heuristic_name(status.heuristic), a, b, c);
+            if (u->rss_time + 0.5 < runtime_monotonic_seconds()) {
+                u->rss = runtime_current_rss_mib();
+                u->rss_time = runtime_monotonic_seconds();
             }
-            scr_printf(sc, x, yy + 1, ST_DIM, "time %s  rss %.1f MiB  gpu %s  seed %" PRIu64, tm, u->rss,
-                evaluator_gpu_enabled(&o->evaluator) ? "OpenCL" : "off", o->seed);
-            if (o->heuristic == HEURISTIC_SA) {
-                const double acc = o->sa_window_steps ? 100.0 * (double)o->sa_window_accepted / (double)o->sa_window_steps : 0.0;
-                scr_printf(sc, x, yy + 2, ST_DIM, "temp %.3g  acceptance %.0f%%  stagnation %" PRIu64, o->sa_temperature, acc, o->sa_stagnation);
-            } else if (o->heuristic == HEURISTIC_MLP) {
-                const char *stage = o->n_stage == -2 ? "train" : o->n_stage == -1 ? "infer" : nullptr;
+            scr_printf(sc, x, yy + 1, ST_DIM, "time %s  rss %.1f MiB  gpu %s  seed %" PRIu64,
+                tm, u->rss, status.gpu_enabled ? "OpenCL" : "off", status.seed);
+            if (status.heuristic == HEURISTIC_SA) {
+                const double acc = status.sa_window_steps
+                    ? 100.0 * (double)status.sa_window_accepted / (double)status.sa_window_steps
+                    : 0.0;
+                scr_printf(sc, x, yy + 2, ST_DIM,
+                    "temp %.3g  acceptance %.0f%%  stagnation %" PRIu64,
+                    status.sa_temperature, acc, status.sa_stagnation);
+            } else if (status.heuristic == HEURISTIC_MLP) {
+                const char *stage = status.stage == -2 ? "train" :
+                    status.stage == -1 ? "infer" : nullptr;
                 char sbuf[16];
                 if (!stage) {
-                    (void)snprintf(sbuf, sizeof(sbuf), "%d", o->n_stage);
+                    (void)snprintf(sbuf, sizeof(sbuf), "%d", status.stage);
                     stage = sbuf;
                 }
                 if (isfinite(u->last_loss))
-                    scr_printf(sc, x, yy + 2, ST_DIM, "episode %d  stage %s  iter %d  loss %.5g", o->n_episode, stage, o->n_iteration, u->last_loss);
+                    scr_printf(sc, x, yy + 2, ST_DIM,
+                        "episode %d  stage %s  iter %d  loss %.5g",
+                        status.episode, stage, status.iteration, u->last_loss);
                 else
-                    scr_printf(sc, x, yy + 2, ST_DIM, "episode %d  stage %s  iter %d", o->n_episode, stage, o->n_iteration);
+                    scr_printf(sc, x, yy + 2, ST_DIM,
+                        "episode %d  stage %s  iter %d",
+                        status.episode, stage, status.iteration);
             } else {
-                scr_printf(sc, x, yy + 2, ST_DIM, "iteration %d", o->n_iteration);
+                scr_printf(sc, x, yy + 2, ST_DIM, "iteration %d", status.iteration);
             }
         } else {
             const int mx = s->sym_x ? s->size_x / 2 : 0, my = s->sym_y ? s->size_y / 2 : 0, mz = s->sym_z ? s->size_z / 2 : 0;
@@ -2228,16 +2252,17 @@ static void draw_preview(Ui *u, int px, int py, int pw, int ph) {
     if (ss) {
         const char *l, *un;
         char tail[48];
-        fmt_group(tail, sizeof(tail), objective_value(s, &u->opt->best.value, &l, &un), 2);
+        fmt_group(tail, sizeof(tail), objective_value(s, &status.best->value, &l, &un), 2);
         draw_spark(sc, x, yy, w, "best", u->hist, u->hist_n, tail);
         ++yy;
-        if (mlp && u->opt->loss_count) {
+        if (mlp && status.loss_history_count) {
             double loss[FISSION_LOSS_HISTORY];
-            const size_t cnt = u->opt->loss_count;
-            const size_t start = cnt < FISSION_LOSS_HISTORY ? 0 : u->opt->loss_pos;
-            for (size_t i = 0; i < cnt; ++i) loss[i] = u->opt->loss_history[(start + i) % FISSION_LOSS_HISTORY];
-            (void)snprintf(tail, sizeof(tail), "%.4g", loss[cnt - 1]);
-            draw_spark(sc, x, yy, w, "loss", loss, cnt, tail);
+            const size_t count = status.loss_history_count;
+            const size_t start = count < FISSION_LOSS_HISTORY ? 0 : status.loss_history_next;
+            for (size_t i = 0; i < count; ++i)
+                loss[i] = status.loss_history[(start + i) % FISSION_LOSS_HISTORY];
+            (void)snprintf(tail, sizeof(tail), "%.4g", loss[count - 1U]);
+            draw_spark(sc, x, yy, w, "loss", loss, count, tail);
             ++yy;
         } else if (mlp) {
             ++yy;
@@ -2291,8 +2316,8 @@ static void draw_help(Ui *u, int rows, int cols) {
     const int colw = (w - 4) / 3;
     for (int t = 0; t < tile_count; ++t) {
         const int cx = x + 2 + (t % 3) * colw, cy = y + 1 + nl + t / 3;
-        const char *code = overhaul ? overhaul_tile_code(t) : preview_codes[t];
-        const char *name = overhaul ? overhaul_tile_display_name(t) : preview_names[t];
+        const char *code = overhaul ? overhaul_tile_code(t) : pre_overhaul_tile_code(t);
+        const char *name = overhaul ? overhaul_tile_display_name(t) : pre_overhaul_tile_display_name(t);
         scr_text(s, cx, cy, code, overhaul ? overhaul_tile_style(t) : tile_style(t));
         scr_printf(s, cx + 3, cy, ST_NORMAL, "%.*s", colw - 4, name);
     }
@@ -2312,15 +2337,17 @@ static void draw_all(Ui *u) {
         scr_flush(s);
         return;
     }
-    const double now = monotonic_seconds();
+    const double now = runtime_monotonic_seconds();
     scr_fill(s, 0, 0, cols, 1, ST_TITLE);
     scr_text(s, 1, 0, u->edit.algorithm == ALGORITHM_OVERHAUL ?
         "FissionOpt - NuclearCraft: Overhauled reactor optimizer" :
         "FissionOpt - pre-overhaul NuclearCraft reactor optimizer", ST_TITLE);
     char badge[64];
     switch (u->state) {
-        case RUN_RUNNING: (void)snprintf(badge, sizeof(badge), "RUNNING %s", heuristic_name(u->opt->heuristic)); break;
-        case RUN_PAUSED: (void)snprintf(badge, sizeof(badge), "PAUSED %s", heuristic_name(u->opt->heuristic)); break;
+        case RUN_RUNNING: (void)snprintf(badge, sizeof(badge), "RUNNING %s",
+            heuristic_name(opt_get_status(u->opt).heuristic)); break;
+        case RUN_PAUSED: (void)snprintf(badge, sizeof(badge), "PAUSED %s",
+            heuristic_name(opt_get_status(u->opt).heuristic)); break;
         case RUN_DONE: (void)snprintf(badge, sizeof(badge), "DONE (%s)", u->done_reason ? u->done_reason : "stopped"); break;
         default: (void)snprintf(badge, sizeof(badge), "IDLE"); break;
     }
@@ -2528,7 +2555,7 @@ static void ui_loop(Ui *u) {
                 eps_update(u);
             }
         }
-        const double now = monotonic_seconds();
+        const double now = runtime_monotonic_seconds();
         if (u->dirty || now - last_draw >= (u->state == RUN_RUNNING ? 0.1 : 0.25)) {
             draw_all(u);
             last_draw = now;
@@ -2550,13 +2577,14 @@ static void ui_loop(Ui *u) {
     }
 }
 
-int ui_run(Settings *run_settings, Opt *opt, bool opt_loaded, UiRunOptions *options,
+int ui_run(Settings *run_settings, Opt **opt_ptr, bool opt_loaded, UiRunOptions *options,
         const UiEnv *env, UiResult *result) {
+    if (!run_settings || !opt_ptr || !options || !env || !result) return 1;
     memset(result, 0, sizeof(*result));
     Ui *u = calloc(1, sizeof(*u));
     if (!u) return 1;
     u->run_settings = run_settings;
-    u->opt = opt;
+    u->opt = *opt_ptr;
     u->env = env;
     u->edit = *run_settings;
     u->edit_default = u->edit;
@@ -2573,10 +2601,11 @@ int ui_run(Settings *run_settings, Opt *opt, bool opt_loaded, UiRunOptions *opti
     const char *ct = getenv("COLORTERM");
     u->scr.truecolor = ct && (strstr(ct, "truecolor") || strstr(ct, "24bit"));
     if (opt_loaded) {
+        const OptStatus status = opt_get_status(u->opt);
         u->opt_alive = true;
         u->state = RUN_PAUSED;
-        u->run.heuristic = opt->heuristic;
-        u->run.seed = opt->seed;
+        u->run.heuristic = status.heuristic;
+        u->run.seed = status.seed;
         u->run_default = u->run;
         u->view = 1;
         history_reset(u);
@@ -2598,6 +2627,7 @@ int ui_run(Settings *run_settings, Opt *opt, bool opt_loaded, UiRunOptions *opti
     result->stop_reason = u->done_reason ? u->done_reason : "UI quit";
     result->status = u->exit_status;
     *options = u->run;
+    *opt_ptr = u->opt;
     free(u->scr.cur);
     free(u->scr.prev);
     free(u->scr.out);

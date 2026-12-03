@@ -1,4 +1,4 @@
-#include "fission.h"
+#include "optimizer_internal.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -17,7 +17,7 @@ static void count_evaluations(Opt *opt, uint64_t count) {
 
 static int evaluate_sample(Opt *opt, Sample *sample) {
     count_evaluations(opt, 1U);
-    return evaluator_run(&opt->evaluator, sample->state, &sample->value);
+    return evaluator_run(opt->evaluator, sample->state, &sample->value);
 }
 
 static int ensure_batch_capacity(Opt *opt, size_t count) {
@@ -50,7 +50,7 @@ static int evaluate_sample_refs(Opt *opt, Sample *const *samples, size_t count) 
         values[i] = &samples[i]->value;
     }
     count_evaluations(opt, (uint64_t)count);
-    const int result = evaluator_run_batch(&opt->evaluator, states, values, count);
+    const int result = evaluator_run_batch(opt->evaluator, states, values, count);
     free(states);
     free(values);
     return result;
@@ -104,63 +104,117 @@ static double overhaul_max_output(const Settings *s) {
     return value > 0.0 ? value : 1.0;
 }
 
-static bool feasible(const Opt *opt, const Evaluation *x) {
-    if (opt->settings->algorithm == ALGORITHM_OVERHAUL)
-        return x->total_positive_net_heat == 0 &&
-            (!opt->settings->overhaul_controllable || x->active_cells_with_shield == 0);
-    return !opt->settings->ensure_heat_neutral || x->net_heat <= 0.0;
+/* Pre-overhaul feasibility is a single net-heat constraint when enabled. */
+static bool pre_overhaul_feasible(const Settings *settings, const Evaluation *value) {
+    return !settings->ensure_heat_neutral || value->net_heat <= 0.0;
 }
 
-static double raw_fitness(const Opt *opt, const Evaluation *x) {
-    if (opt->settings->algorithm == ALGORITHM_OVERHAUL) {
-        switch (opt->settings->goal) {
-            case GOAL_BREEDER: return (double)x->n_active_cells;
-            case GOAL_EFFICIENCY: return x->efficiency;
-            case GOAL_IRRADIATION:
-                return (double)x->irradiator_flux / overhaul_min_criticality(opt->settings);
-            case GOAL_POWER:
-            default: return x->power / overhaul_max_output(opt->settings);
-        }
+/* Overhaul feasibility counts positive-heat cells and optionally forbids shielded cells. */
+static bool overhaul_feasible(const Settings *settings, const Evaluation *value) {
+    return value->total_positive_net_heat == 0 &&
+        (!settings->overhaul_controllable || value->active_cells_with_shield == 0);
+}
+
+static bool evaluation_feasible(const Settings *settings, const Evaluation *value) {
+    switch (settings->algorithm) {
+        case ALGORITHM_PRE_OVERHAUL:
+            return pre_overhaul_feasible(settings, value);
+        case ALGORITHM_OVERHAUL:
+            return overhaul_feasible(settings, value);
     }
-    switch (opt->settings->goal) {
-        case GOAL_BREEDER: return x->avg_breed;
+    return false;
+}
+
+static double pre_overhaul_raw_fitness(const Settings *settings, const Evaluation *value) {
+    switch (settings->goal) {
+        case GOAL_BREEDER:
+            return value->avg_breed;
         case GOAL_EFFICIENCY:
-            return opt->settings->ensure_heat_neutral ? (x->efficiency - 1.0) * x->duty_cycle : x->efficiency - 1.0;
+            return settings->ensure_heat_neutral
+                ? (value->efficiency - 1.0) * value->duty_cycle
+                : value->efficiency - 1.0;
         case GOAL_POWER:
-        default: return x->avg_mult;
+        case GOAL_IRRADIATION: /* Irradiation is rejected by pre-overhaul validation. */
+            return value->avg_mult;
     }
+    return 0.0;
 }
 
-static double feasible_fitness(const Opt *opt, const Evaluation *value) {
-    const double score = raw_fitness(opt, value);
-    if (opt->settings->algorithm == ALGORITHM_OVERHAUL) return score;
-    const double scale = fmax(opt->settings->fuel_base_heat, value->heat);
+static double overhaul_raw_fitness(const Settings *settings, const Evaluation *value) {
+    switch (settings->goal) {
+        case GOAL_BREEDER:
+            return (double)value->n_active_cells;
+        case GOAL_EFFICIENCY:
+            return value->efficiency;
+        case GOAL_IRRADIATION:
+            return (double)value->irradiator_flux / overhaul_min_criticality(settings);
+        case GOAL_POWER:
+            return value->power / overhaul_max_output(settings);
+    }
+    return 0.0;
+}
+
+static double raw_fitness(const Opt *opt, const Evaluation *value) {
+    switch (opt->settings->algorithm) {
+        case ALGORITHM_PRE_OVERHAUL:
+            return pre_overhaul_raw_fitness(opt->settings, value);
+        case ALGORITHM_OVERHAUL:
+            return overhaul_raw_fitness(opt->settings, value);
+    }
+    return 0.0;
+}
+
+/* Pre-overhaul tie-breaking mildly prefers valid, heat-efficient layouts. */
+static double pre_overhaul_feasible_fitness(const Settings *settings,
+        const Evaluation *value) {
+    const double score = pre_overhaul_raw_fitness(settings, value);
+    const double scale = fmax(settings->fuel_base_heat, value->heat);
     const double excess_cooling = fmax(0.0, -value->net_heat) / scale;
     const double waste = (double)value->invalid_count + excess_cooling;
     return score - waste * (1.0 + fabs(score)) * 1e-9;
 }
 
-static double current_fitness(Opt *opt, const Sample *x) {
+static double pre_overhaul_current_fitness(const Settings *settings,
+        const Evaluation *value, double infeasibility_penalty) {
+    if (pre_overhaul_feasible(settings, value))
+        return pre_overhaul_feasible_fitness(settings, value);
+
+    const double scale = fmax(settings->fuel_base_heat, value->heat);
+    return pre_overhaul_raw_fitness(settings, value) -
+        value->net_heat / scale * infeasibility_penalty;
+}
+
+/* The Overhaul MLP score rewards flux, then penalises heat and shield violations. */
+static double overhaul_current_fitness(const Settings *settings,
+        const Evaluation *value, double infeasibility_penalty) {
+    const double min_criticality = overhaul_min_criticality(settings);
+    double score = overhaul_raw_fitness(settings, value);
+    score += fmin((double)value->total_raw_flux, min_criticality) / min_criticality;
+    score += fmin((double)value->max_cell_flux, min_criticality) / min_criticality;
+    score -= (double)value->total_positive_net_heat /
+        overhaul_min_heat(settings) * infeasibility_penalty;
+    if (settings->overhaul_controllable)
+        score -= (double)value->active_cells_with_shield * infeasibility_penalty;
+    return score;
+}
+
+static double current_fitness(Opt *opt, const Sample *sample) {
     if (opt->n_stage == -1) {
         double prediction = 0.0;
-        if (net_infer(opt->net, x, opt->settings, &prediction) == 0) return prediction;
+        if (net_infer(opt->net, sample, opt->settings, &prediction) == 0) return prediction;
         return 0.0;
     }
     if (opt->n_stage == -2) return 0.0;
-    if (opt->settings->algorithm == ALGORITHM_OVERHAUL) {
-        const double min_crit = overhaul_min_criticality(opt->settings);
-        double score = raw_fitness(opt, &x->value);
-        score += fmin((double)x->value.total_raw_flux, min_crit) / min_crit;
-        score += fmin((double)x->value.max_cell_flux, min_crit) / min_crit;
-        score -= (double)x->value.total_positive_net_heat / overhaul_min_heat(opt->settings) * opt->infeasibility_penalty;
-        if (opt->settings->overhaul_controllable)
-            score -= (double)x->value.active_cells_with_shield * opt->infeasibility_penalty;
-        return score;
+
+    switch (opt->settings->algorithm) {
+        case ALGORITHM_PRE_OVERHAUL:
+            return pre_overhaul_current_fitness(opt->settings, &sample->value,
+                opt->infeasibility_penalty);
+        case ALGORITHM_OVERHAUL:
+            return overhaul_current_fitness(opt->settings, &sample->value,
+                opt->infeasibility_penalty);
     }
-    if (feasible(opt, &x->value)) return feasible_fitness(opt, &x->value);
-    const double scale = fmax(opt->settings->fuel_base_heat, x->value.heat);
-    return raw_fitness(opt, &x->value) -
-        x->value.net_heat / scale * opt->infeasibility_penalty;
+    return 0.0;
 }
 
 static int get_n_sym(const Opt *opt, int x, int y, int z) {
@@ -382,39 +436,66 @@ static int restart(Opt *opt) {
     return randomize_sample(opt, &opt->parent);
 }
 
-static double heuristic_fitness(const Opt *opt, const Sample *sample) {
-    if (opt->settings->algorithm == ALGORITHM_OVERHAUL) {
-        const double min_crit = overhaul_min_criticality(opt->settings);
-        double score = raw_fitness(opt, &sample->value);
-        score += fmin((double)sample->value.total_raw_flux, min_crit) / min_crit;
-        score += fmin((double)sample->value.max_cell_flux, min_crit) / min_crit;
-        score -= (double)sample->value.total_positive_net_heat / overhaul_min_heat(opt->settings);
-        if (opt->settings->overhaul_controllable)
-            score -= (double)sample->value.active_cells_with_shield;
-        return score;
-    }
-    const double score = raw_fitness(opt, &sample->value);
-    const double scale = fmax(opt->settings->fuel_base_heat, sample->value.heat);
-    if (!feasible(opt, &sample->value)) {
-        const double violation = fmax(0.0, sample->value.net_heat) / scale;
+static double pre_overhaul_heuristic_fitness(const Opt *opt, const Evaluation *value) {
+    const double score = pre_overhaul_raw_fitness(opt->settings, value);
+    if (!pre_overhaul_feasible(opt->settings, value)) {
+        const double scale = fmax(opt->settings->fuel_base_heat, value->heat);
+        const double violation = fmax(0.0, value->net_heat) / scale;
         const double stagnation = opt->max_converge > 0
-            ? fmin(1.0, (double)opt->n_converge / (double)opt->max_converge) : 0.0;
+            ? fmin(1.0, (double)opt->n_converge / (double)opt->max_converge)
+            : 0.0;
         const double penalty = 2.0 + 8.0 * stagnation;
         return score - violation * (1.0 + fabs(score)) * penalty;
     }
-
-    return feasible_fitness(opt, &sample->value);
+    return pre_overhaul_feasible_fitness(opt->settings, value);
 }
 
-static double secondary_waste(const Settings *settings, const Evaluation *value) {
-    if (settings->algorithm == ALGORITHM_OVERHAUL)
-        return (double)value->total_positive_net_heat + (double)value->active_cells_with_shield;
+/* Overhaul uses a fixed structural score; unlike pre-overhaul it has no cooling waste term. */
+static double overhaul_heuristic_fitness(const Settings *settings,
+        const Evaluation *value) {
+    const double min_criticality = overhaul_min_criticality(settings);
+    double score = overhaul_raw_fitness(settings, value);
+    score += fmin((double)value->total_raw_flux, min_criticality) / min_criticality;
+    score += fmin((double)value->max_cell_flux, min_criticality) / min_criticality;
+    score -= (double)value->total_positive_net_heat / overhaul_min_heat(settings);
+    if (settings->overhaul_controllable)
+        score -= (double)value->active_cells_with_shield;
+    return score;
+}
+
+static double heuristic_fitness(const Opt *opt, const Sample *sample) {
+    switch (opt->settings->algorithm) {
+        case ALGORITHM_PRE_OVERHAUL:
+            return pre_overhaul_heuristic_fitness(opt, &sample->value);
+        case ALGORITHM_OVERHAUL:
+            return overhaul_heuristic_fitness(opt->settings, &sample->value);
+    }
+    return 0.0;
+}
+
+static double pre_overhaul_secondary_waste(const Settings *settings,
+        const Evaluation *value) {
     const double scale = fmax(settings->fuel_base_heat, value->heat);
     return (double)value->invalid_count + fmax(0.0, -value->net_heat) / scale;
 }
 
+static double overhaul_secondary_waste(const Evaluation *value) {
+    return (double)value->total_positive_net_heat +
+        (double)value->active_cells_with_shield;
+}
+
+static double secondary_waste(const Settings *settings, const Evaluation *value) {
+    switch (settings->algorithm) {
+        case ALGORITHM_PRE_OVERHAUL:
+            return pre_overhaul_secondary_waste(settings, value);
+        case ALGORITHM_OVERHAUL:
+            return overhaul_secondary_waste(value);
+    }
+    return 0.0;
+}
+
 static int consider_cleaned_best(Opt *opt, const Sample *cleaned) {
-    if (!feasible(opt, &cleaned->value)) return 0;
+    if (!evaluation_feasible(opt->settings, &cleaned->value)) return 0;
 
     const double candidate_score = raw_fitness(opt, &cleaned->value);
     const double best_score = raw_fitness(opt, &opt->best.value);
@@ -447,7 +528,7 @@ static int update_best(Opt *opt, const Sample *candidate) {
 
     if (removed_invalid_tile) {
         count_evaluations(opt, 1U);
-        if (evaluator_run(&opt->evaluator, cleaned->state, &cleaned->value)) return -1;
+        if (evaluator_run(opt->evaluator, cleaned->state, &cleaned->value)) return -1;
     }
     return consider_cleaned_best(opt, cleaned);
 }
@@ -1147,29 +1228,33 @@ static int calibrate_sa_temperature(Opt *opt) {
     return 0;
 }
 
-int opt_init(Opt *opt, const Settings *settings, uint64_t seed) {
-    return opt_init_heuristic(opt, settings, seed, HEURISTIC_MLP);
+int opt_init(Opt **out, const Settings *settings, uint64_t seed) {
+    return opt_init_heuristic(out, settings, seed, HEURISTIC_MLP);
 }
 
-int opt_init_heuristic(Opt *opt, const Settings *settings, uint64_t seed, Heuristic heuristic) {
-    return opt_init_heuristic_with_gpu(opt, settings, seed, heuristic,
+int opt_init_heuristic(Opt **out, const Settings *settings, uint64_t seed,
+        Heuristic heuristic) {
+    return opt_init_heuristic_with_gpu(out, settings, seed, heuristic,
         false, nullptr, 0U);
 }
 
-int opt_init_heuristic_with_gpu(Opt *opt, const Settings *settings,
+int opt_init_heuristic_with_gpu(Opt **out, const Settings *settings,
         uint64_t seed, Heuristic heuristic, bool use_gpu,
         char *gpu_error, size_t gpu_error_size) {
+    if (!out || !settings) return -1;
+    *out = nullptr;
     if (gpu_error && gpu_error_size) gpu_error[0] = '\0';
-    memset(opt, 0, sizeof(*opt));
     if (heuristic < HEURISTIC_MLP || heuristic > HEURISTIC_TABU) return -1;
+
+    Opt *opt = calloc(1, sizeof(*opt));
+    if (!opt) return -1;
     opt->settings = settings;
     opt->heuristic = heuristic;
     opt->seed = seed;
     pcg32_seed(&opt->rng, seed, UINT64_C(0xda3e39cb94b95bdb));
-    if (evaluator_init(&opt->evaluator, settings)) goto fail;
-    if (use_gpu && evaluator_gpu_init(&opt->evaluator, gpu_error, gpu_error_size)) {
-
-    }
+    if (evaluator_create(&opt->evaluator, settings)) goto fail;
+    /* OpenCL is optional: failed initialisation leaves the CPU evaluator ready. */
+    if (use_gpu) (void)evaluator_gpu_init(opt->evaluator, gpu_error, gpu_error_size);
     const size_t volume = volume_of(settings);
     const int mx = settings->sym_x ? settings->size_x / 2 : 0;
     const int my = settings->sym_y ? settings->size_y / 2 : 0;
@@ -1291,6 +1376,7 @@ int opt_init_heuristic_with_gpu(Opt *opt, const Settings *settings,
     }
 
     if (heuristic == HEURISTIC_SA && calibrate_sa_temperature(opt)) goto fail;
+    *out = opt;
     return 0;
 fail:
     opt_destroy(opt);
@@ -1314,9 +1400,42 @@ void opt_destroy(Opt *opt) {
     for (int i = 0; i < FISSION_N_CHILDREN; ++i) sample_destroy(&opt->children[i]);
     sample_destroy(&opt->parent);
     sample_destroy(&opt->best);
-    evaluator_destroy(&opt->evaluator);
+    evaluator_destroy(opt->evaluator);
     free(opt->allowed_coords);
-    memset(opt, 0, sizeof(*opt));
+    free(opt);
+}
+
+int opt_enable_gpu(Opt *opt, char *error, size_t error_size) {
+    return opt && opt->evaluator
+        ? evaluator_gpu_init(opt->evaluator, error, error_size)
+        : -1;
+}
+
+OptStatus opt_get_status(const Opt *opt) {
+    if (!opt) return (OptStatus){};
+    return (OptStatus){
+        .best = &opt->best,
+        .loss_history = opt->loss_history,
+        .loss_history_count = opt->loss_count,
+        .loss_history_next = opt->loss_pos,
+        .seed = opt->seed,
+        .total_steps = opt->total_steps,
+        .total_evaluations = opt->total_evaluations,
+        .episode = opt->n_episode,
+        .stage = opt->n_stage,
+        .iteration = opt->n_iteration,
+        .heuristic = opt->heuristic,
+        .neural_net_enabled = opt->net != nullptr,
+        .gpu_enabled = evaluator_gpu_enabled(opt->evaluator),
+        .accessibility_profile_enabled = opt->evaluator &&
+            opt->evaluator->accessibility_profile_enabled,
+        .sa_temperature = opt->sa_temperature,
+        .sa_stagnation = opt->sa_stagnation,
+        .sa_window_steps = opt->sa_window_steps,
+        .sa_window_accepted = opt->sa_window_accepted,
+        .accessibility = opt->evaluator
+            ? opt->evaluator->accessibility_stats : (CoolerAccessibilityStats){}
+    };
 }
 
 const char *heuristic_name(Heuristic heuristic) {
@@ -1325,8 +1444,8 @@ const char *heuristic_name(Heuristic heuristic) {
         case HEURISTIC_SA: return "sa";
         case HEURISTIC_MGA: return "mga";
         case HEURISTIC_TABU: return "tabu";
-        default: return "unknown";
     }
+    return "unknown";
 }
 
 static int opt_step_sa(Opt *opt) {
@@ -1613,7 +1732,7 @@ static int opt_step_tabu(Opt *opt) {
     for (size_t attempt = 0U; attempt < batch_count; ++attempt) {
         candidate = &opt->batch_candidates[attempt];
         const double fitness = heuristic_fitness(opt, candidate);
-        const bool aspiration = feasible(opt, &candidate->value) &&
+        const bool aspiration = evaluation_feasible(opt->settings, &candidate->value) &&
             raw_fitness(opt, &candidate->value) > global_best_raw &&
             fitness > global_best_fitness;
         const bool blocked = !aspiration && tabu_candidate_blocked(opt, candidate);
@@ -1737,13 +1856,14 @@ int opt_step(Opt *opt, double *loss_out) {
             if (opt->inference_failed && restart(opt)) return -1;
             net_new_trajectory(opt->net);
             if (net_append_trajectory(opt->net, &opt->parent, s)) return -1;
-        } else if (feasible(opt, &opt->parent.value) || opt->infeasibility_penalty > 1e8) {
+        } else if (evaluation_feasible(opt->settings, &opt->parent.value) || opt->infeasibility_penalty > 1e8) {
             opt->infeasibility_penalty = 0.0;
             if (opt->net) {
                 opt->n_stage = -2;
-                const double target = feasible(opt, &opt->parent.value) ? raw_fitness(opt, &opt->parent.value) : 0.0;
+                const double target = evaluation_feasible(opt->settings, &opt->parent.value) ? raw_fitness(opt, &opt->parent.value) : 0.0;
                 if (net_finish_trajectory(opt->net, target)) return -1;
-                opt->n_iteration = (int)((net_trajectory_length(opt->net) * FISSION_N_EPOCH + FISSION_N_MINIBATCH - 1U) / FISSION_N_MINIBATCH);
+                opt->n_iteration = (int)((net_trajectory_length(opt->net) * (size_t)FISSION_N_EPOCH +
+                    (size_t)FISSION_N_MINIBATCH - 1U) / (size_t)FISSION_N_MINIBATCH);
                 ++opt->total_steps;
                 return 0;
             }
@@ -1752,14 +1872,14 @@ int opt_step(Opt *opt, double *loss_out) {
             if (restart(opt)) return -1;
         } else {
             ++opt->n_stage;
-            if (opt->infeasibility_penalty) opt->infeasibility_penalty *= 2.0;
+            if (opt->infeasibility_penalty != 0.0) opt->infeasibility_penalty *= 2.0;
             else opt->infeasibility_penalty = pcg32_unit(&opt->rng);
         }
         opt->parent_fitness = current_fitness(opt, &opt->parent);
     }
 
     if (!opt->n_episode && !opt->n_stage && !opt->n_iteration &&
-        feasible(opt, &opt->parent.value)) {
+        evaluation_feasible(opt->settings, &opt->parent.value)) {
         if (update_best(opt, &opt->parent) < 0) return -1;
     }
 

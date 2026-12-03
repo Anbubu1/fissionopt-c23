@@ -1,4 +1,4 @@
-OPT       ?= -O3 -march=native -DNDEBUG -fno-math-errno -flto -funroll-loops -fno-semantic-interposition -g -fno-omit-frame-pointer
+OPT       ?= -O3 -march=native -DNDEBUG -fno-math-errno -funroll-loops -fno-semantic-interposition -g -fno-omit-frame-pointer
 PREFIX    ?= /usr/local
 TARGET    := fissionopt
 BUILD_DIR := build
@@ -6,7 +6,7 @@ BUILD_DIR := build
 WINDOWS_CC      ?= x86_64-w64-mingw32-gcc
 WINDOWS_TARGET  ?= $(TARGET).exe
 WINDOWS_BUILD   ?= build-windows
-WINDOWS_OPT     ?= -O3 -DNDEBUG -fno-math-errno -flto -funroll-loops
+WINDOWS_OPT     ?= -O3 -DNDEBUG -fno-math-errno -funroll-loops
 WINDOWS_CPPFLAGS ?= -Isrc -isystem $(INI_DIR) -D_WIN32_WINNT=0x0A00
 WINDOWS_CFLAGS   ?= -std=c23 -MMD -MP -g $(WINDOWS_OPT)
 WINDOWS_LDFLAGS  ?=
@@ -26,14 +26,20 @@ INI_FILES := $(INI_DIR)/ini.c $(INI_DIR)/ini.h
 
 CPPFLAGS += -Isrc -isystem $(INI_DIR) -D_POSIX_C_SOURCE=200809L
 CFLAGS   += -std=c23 -MMD -MP -g $(OPT)
-WARN     := -Wall -Wextra -Wpedantic -Wconversion -Wshadow
+WARN     ?= -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
 LDLIBS   += -lm -ldl
 
-APP_SOURCES := main fission overhaul gpu opt net po_config o_config checkpoint ui
+APP_SOURCES := main runtime settings evaluation rng tile evaluator overhaul gpu opt net po_config o_config checkpoint ui
 OBJECTS     := $(APP_SOURCES:%=$(BUILD_DIR)/%.o) $(BUILD_DIR)/ini.o
+TEST_TARGET := $(BUILD_DIR)/test_core
+TEST_OBJECTS := $(BUILD_DIR)/settings.o $(BUILD_DIR)/evaluation.o \
+	$(BUILD_DIR)/rng.o $(BUILD_DIR)/tile.o $(BUILD_DIR)/evaluator.o \
+	$(BUILD_DIR)/overhaul.o $(BUILD_DIR)/gpu.o $(BUILD_DIR)/test_core.o
 
-.PHONY: all clean deps check-deps install windows windows-binary benchmark
+.PHONY: all clean deps check-deps check test install windows windows-binary benchmark
 all: $(TARGET)
+
+deps: check-deps
 
 $(TARGET): $(OBJECTS)
 	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
@@ -43,6 +49,15 @@ $(BUILD_DIR):
 
 $(BUILD_DIR)/%.o: src/%.c | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -c $< -o $@
+
+$(BUILD_DIR)/test_core.o: tests/test_core.c | $(BUILD_DIR)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -c $< -o $@
+
+$(TEST_TARGET): $(TEST_OBJECTS)
+	$(CC) $(LDFLAGS) $^ $(LDLIBS) -o $@
+
+test: $(TEST_TARGET)
+	./$(TEST_TARGET)
 
 $(BUILD_DIR)/ini.o: $(INI_FILES) | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $(INI_DIR)/ini.c -o $@
@@ -75,6 +90,12 @@ $(INI_FILES):
 
 check-deps: $(INI_FILES)
 
+check: $(TARGET) $(TEST_TARGET)
+	./$(TEST_TARGET)
+	./$(TARGET) --help >/dev/null
+	./$(TARGET) --ini-template >/dev/null
+	./$(TARGET) --ini-template --algorithm overhaul >/dev/null
+
 install: $(TARGET)
 	install -Dm755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(TARGET)
 
@@ -83,6 +104,7 @@ clean:
 
 -include $(OBJECTS:.o=.d)
 -include $(WINDOWS_OBJECTS:.o=.d)
+-include $(BUILD_DIR)/test_core.d
 
 # Runs each maintained heuristic from a clean initialization with identical settings and seed.
 # Each process stops at the first of the 600-second timeout or 1024 MiB RSS cap.

@@ -1,4 +1,5 @@
-#include "fission.h"
+#include "config_internal.h"
+#include "tile.h"
 
 #include "ini.h"
 
@@ -7,13 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-
-int settings_set_overhaul_fuel_type(Settings *settings, const char *fuel_type,
-        char *error, size_t error_size);
-void print_overhaul_fuel_types(FILE *stream);
-void print_overhaul_ini_template(FILE *stream);
-int overhaul_config_handler(Settings *settings, const char *section,
-        const char *name, const char *value, char *error, size_t error_size);
 
 static const double default_rates[TILE_CELL] = {
     60, 90, 90, 120, 130, 120, 150, 140, 120, 160, 80, 160, 80, 120, 110,

@@ -1,5 +1,9 @@
-#include "fission.h"
+#include "checkpoint.h"
+#include "config.h"
+#include "optimizer.h"
+#include "tile.h"
 #include "platform.h"
+#include "runtime.h"
 #include "ui.h"
 
 #include <errno.h>
@@ -333,75 +337,6 @@ static int parse_cli(int argc, char **argv, CliOptions *options) {
     return 0;
 }
 
-double monotonic_seconds(void) {
-    return (double)fission_monotonic_ns() / 1e9;
-}
-
-double current_rss_mib(void) {
-    return fission_current_rss_mib();
-}
-
-const char *const preview_codes[TILE_AIR + 1] = {
-    "Wt", "Rs", "Qz", "Au", "Gs", "Lp", "Dm", "He", "Ed", "Ct",
-    "Fe", "Em", "Cu", "Sn", "Mg",
-    "WT", "RS", "QZ", "AU", "GS", "LP", "DM", "HE", "ED", "CT",
-    "FE", "EM", "CU", "SN", "MG",
-    "##", "[]", ".."
-};
-
-const char *const preview_names[TILE_AIR + 1] = {
-    "Water cooler", "Redstone cooler", "Quartz cooler", "Gold cooler",
-    "Glowstone cooler", "Lapis cooler", "Diamond cooler", "Helium cooler",
-    "Enderium cooler", "Cryotheum cooler", "Iron cooler", "Emerald cooler",
-    "Copper cooler", "Tin cooler", "Magnesium cooler",
-    "Active water cooler", "Active redstone cooler", "Active quartz cooler",
-    "Active gold cooler", "Active glowstone cooler", "Active lapis cooler",
-    "Active diamond cooler", "Active helium cooler", "Active enderium cooler",
-    "Active cryotheum cooler", "Active iron cooler", "Active emerald cooler",
-    "Active copper cooler", "Active tin cooler", "Active magnesium cooler",
-    "Fuel cell", "Moderator", "Air / empty"
-};
-
-
-const unsigned char preview_rgb[TILE_AIR + 1][3] = {
-    {  30, 144, 255 },   // Wt
-    { 255,   0,   0 },  // Rs
-    { 211, 211, 211 },  // Qz
-    { 255, 215,   0 },  // Au
-    { 221, 204,   0 },  // Gs
-    {   0,   0, 255 },  // Lp
-    { 176, 224, 230 },  // Dm
-    { 240, 128, 128 },  // He
-    {   0, 128, 128 },  // Ed
-    {   0, 191, 255 },  // Ct
-    { 245, 222, 179 },  // Fe
-    {   0, 128,   0 },  // Em
-    { 165,  42,  42 },  // Cu
-    { 176, 196, 222 },  // Sn
-    { 255, 192, 203 },  // Mg
-
-
-    {  30, 144, 255 },  // Wt
-    { 255,   0,   0 },  // Rs
-    { 211, 211, 211 },  // Qz
-    { 255, 215,   0 },  // Au
-    { 221, 204,   0 },  // Gs
-    {   0,   0, 255 },  // Lp
-    { 176, 224, 230 },  // Dm
-    { 240, 128, 128 },  // He
-    {   0, 128, 128 },  // Ed
-    {   0, 191, 255 },  // Ct
-    { 245, 222, 179 },  // Fe
-    {   0, 128,   0 },  // Em
-    { 165,  42,  42 },  // Cu
-    { 176, 196, 222 },  // Sn
-    { 255, 192, 203 },  // Mg
-
-
-    { 128, 128, 128 },  // cell
-    {  64,  64,  64 },  // mod
-    { 255, 255, 255 }   // air
-};
 
 
 static bool stderr_supports_color(void) {
@@ -416,7 +351,7 @@ static bool stderr_supports_color(void) {
 
 
 static const char *preview_code_for(const Settings *s, int tile, char code[3]) {
-    if (s->algorithm == ALGORITHM_PRE_OVERHAUL) return preview_codes[tile];
+    if (s->algorithm == ALGORITHM_PRE_OVERHAUL) return pre_overhaul_tile_code(tile);
     if (tile == OV_AIR) return "..";
     if (tile >= OV_CELL_BASE) {
         const int fuel = (tile - OV_CELL_BASE) / 4;
@@ -431,7 +366,7 @@ static const char *preview_code_for(const Settings *s, int tile, char code[3]) {
 }
 
 static const char *preview_name_for(const Settings *s, int tile) {
-    return s->algorithm == ALGORITHM_OVERHAUL ? overhaul_tile_display_name(tile) : preview_names[tile];
+    return s->algorithm == ALGORITHM_OVERHAUL ? overhaul_tile_display_name(tile) : pre_overhaul_tile_display_name(tile);
 }
 
 static int print_preview_code(const Settings *s, int tile) {
@@ -440,15 +375,18 @@ static int print_preview_code(const Settings *s, int tile) {
     if (!preview_use_color) return fprintf(stderr, "%s", value);
     if (s->algorithm == ALGORITHM_PRE_OVERHAUL) {
         return fprintf(stderr, "\\x1b[38;2;%u;%u;%um%s\\x1b[0m",
-            (unsigned)preview_rgb[tile][0], (unsigned)preview_rgb[tile][1],
-            (unsigned)preview_rgb[tile][2], value);
+            (unsigned)pre_overhaul_tile_rgb(tile)[0],
+            (unsigned)pre_overhaul_tile_rgb(tile)[1],
+            (unsigned)pre_overhaul_tile_rgb(tile)[2], value);
     }
     const unsigned char *rgb = overhaul_tile_rgb(tile);
     return fprintf(stderr, "\\x1b[38;2;%u;%u;%um%s\\x1b[0m",
         (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2], value);
 }
 
-static int emit_best_preview(const Opt *opt, const Settings *s) {
+static int emit_best_preview(const OptStatus *status, const Settings *s) {
+    if (!status || !status->best) return -1;
+    const int *state = status->best->state;
     size_t counts[TILE_STORAGE_COUNT] = {0};
     const int tile_end = settings_overhaul_tile_end(s);
     const int air = settings_tile_air(s);
@@ -456,7 +394,7 @@ static int emit_best_preview(const Opt *opt, const Settings *s) {
     for (int x = 0; x < s->size_x; ++x) {
         for (int y = 0; y < s->size_y; ++y) {
             for (int z = 0; z < s->size_z; ++z) {
-                const int tile = opt->best.state[state_index(s, x, y, z)];
+                const int tile = state[state_index(s, x, y, z)];
                 if (tile < 0 || tile >= tile_end) return -1;
                 ++counts[tile];
             }
@@ -474,7 +412,7 @@ static int emit_best_preview(const Opt *opt, const Settings *s) {
         for (int x = 0; x < s->size_x; ++x) {
             if (fputs("  ", stderr) == EOF) return -1;
             for (int z = 0; z < s->size_z; ++z) {
-                const int tile = opt->best.state[state_index(s, x, y, z)];
+                const int tile = state[state_index(s, x, y, z)];
                 if (print_preview_code(s, tile) < 0) return -1;
                 if (z + 1 < s->size_z && fputc(' ', stderr) == EOF) return -1;
             }
@@ -508,9 +446,10 @@ static void install_signal_handlers(void) {
 
 static int finish_run(Opt *opt, const Settings *settings, const char *state_path,
         const char *stop_reason, int exit_status, bool checkpoint_saved) {
+    const OptStatus status = opt_get_status(opt);
     (void)fprintf(stderr, "\nfissionopt: stopping (%s), heuristic=%s, step=%" PRIu64 ", evaluations=%" PRIu64 ", rss=%.1f MiB\n",
-        stop_reason ? stop_reason : "requested", heuristic_name(opt->heuristic),
-        opt->total_steps, opt->total_evaluations, current_rss_mib());
+        stop_reason ? stop_reason : "requested", heuristic_name(status.heuristic),
+        status.total_steps, status.total_evaluations, runtime_current_rss_mib());
 
     char error[512];
     if (checkpoint_saved)
@@ -521,13 +460,13 @@ static int finish_run(Opt *opt, const Settings *settings, const char *state_path
     } else
         (void)fprintf(stderr, "fissionopt: checkpoint saved to %s\n", state_path);
 
-    if (emit_best_preview(opt, settings)) {
+    if (emit_best_preview(&status, settings)) {
         (void)fputs("error: failed to write reactor preview to stderr\n", stderr);
         exit_status = 1;
     }
 
-    if (opt->evaluator.accessibility_profile_enabled) {
-        const CoolerAccessibilityStats *stats = &opt->evaluator.accessibility_stats;
+    if (status.accessibility_profile_enabled) {
+        const CoolerAccessibilityStats *stats = &status.accessibility;
         (void)fprintf(stderr,
             "\naccessibility profile: dequeued=%" PRIu64
             " neighbor_slots=%" PRIu64 " boundary_skips=%" PRIu64
@@ -543,7 +482,7 @@ static int finish_run(Opt *opt, const Settings *settings, const char *state_path
         }
     }
 
-    const Evaluation *eval = &opt->best.value;
+    const Evaluation *eval = &status.best->value;
     if (settings->algorithm == ALGORITHM_OVERHAUL) {
         (void)fprintf(stderr,
             "\nalgorithm: %s\nheuristic: %s\nseed: %" PRIu64 "\nsteps: %" PRIu64 "\nevaluations: %" PRIu64
@@ -552,16 +491,16 @@ static int finish_run(Opt *opt, const Settings *settings, const char *state_path
             " - positive_net_heat: %d\n - active_cells: %d\n - efficiency: %.10g%%\n"
             " - irradiator_flux: %d\n - total_raw_flux: %d\n - max_cell_flux: %d\n"
             " - functional_blocks: %d\n - density: %.10g\n - sparsity_penalty: %.10g\n",
-            algorithm_name(settings->algorithm), heuristic_name(opt->heuristic), opt->seed,
-            opt->total_steps, opt->total_evaluations, opt->n_episode, opt->n_stage, opt->n_iteration,
+            algorithm_name(settings->algorithm), heuristic_name(status.heuristic), status.seed,
+            status.total_steps, status.total_evaluations, status.episode, status.stage, status.iteration,
             settings->size_x, settings->size_y, settings->size_z, eval->power, eval->raw_output,
             eval->heat, eval->cooling, eval->total_positive_net_heat, eval->n_active_cells,
             eval->efficiency * 100.0, eval->irradiator_flux, eval->total_raw_flux,
             eval->max_cell_flux, eval->n_functional_blocks, eval->density, eval->sparsity_penalty);
     } else {
         (void)fprintf(stderr, "\nalgorithm: %s\nheuristic: %s\nseed: %" PRIu64 "\nsteps: %"PRIu64"\nevaluations: %"PRIu64"\nepisode: %d\nstage: %d\niteration: %d\ndimensions [X rows, Y layers, Z columns]: [%d, %d, %d]\nfuel: [%.10g, %.10g]\nmetrics:\n - power: %.10g\n - heat: %.10g\n - cooling: %.10g\n - net_heat: %.10g\n - duty_cycle: %.10g%%\n - average_power: %.10g\n - average_breeding: %.10g\n - efficiency: %.10g%%\n",
-            algorithm_name(settings->algorithm), heuristic_name(opt->heuristic), opt->seed, opt->total_steps, opt->total_evaluations,
-            opt->n_episode, opt->n_stage, opt->n_iteration, settings->size_x, settings->size_y, settings->size_z,
+            algorithm_name(settings->algorithm), heuristic_name(status.heuristic), status.seed, status.total_steps, status.total_evaluations,
+            status.episode, status.stage, status.iteration, settings->size_x, settings->size_y, settings->size_z,
             settings->fuel_base_power, settings->fuel_base_heat, eval->power, eval->heat, eval->cooling,
             eval->net_heat, eval->duty_cycle * 100, eval->avg_power, eval->avg_breed, eval->efficiency * 100.0);
     }
@@ -576,7 +515,7 @@ static int run_ui(const CliOptions *cli) {
         return 2;
     }
     Settings settings;
-    Opt opt;
+    Opt *opt = nullptr;
     char error[512];
     settings_defaults(&settings);
     settings.size_x = settings.size_y = settings.size_z = 7;
@@ -608,16 +547,17 @@ static int run_ui(const CliOptions *cli) {
         }
         if (cli->algorithm_set && cli->algorithm != settings.algorithm) {
             (void)fprintf(stderr, "error: checkpoint uses algorithm '%s'; resume it with the same --algorithm\n", algorithm_name(settings.algorithm));
-            opt_destroy(&opt);
+            opt_destroy(opt);
             return 2;
         }
-        if (cli->heuristic_set && cli->heuristic != opt.heuristic) {
+        const OptStatus loaded_status = opt_get_status(opt);
+        if (cli->heuristic_set && cli->heuristic != loaded_status.heuristic) {
             (void)fprintf(stderr, "error: checkpoint uses heuristic '%s'; resume it without --heuristic or select the same heuristic\n",
-                heuristic_name(opt.heuristic));
-            opt_destroy(&opt);
+                heuristic_name(loaded_status.heuristic));
+            opt_destroy(opt);
             return 2;
         }
-        if (options.use_gpu && evaluator_gpu_init(&opt.evaluator, error, sizeof(error)))
+        if (options.use_gpu && opt_enable_gpu(opt, error, sizeof(error)))
             (void)fprintf(stderr, "warning: --gpu unavailable (%s); using CPU evaluator\n", error);
         loaded = true;
     } else {
@@ -649,12 +589,15 @@ static int run_ui(const CliOptions *cli) {
     const UiEnv env = {.state_path = cli->state_path, .json_path = "reactor.json", .stop_signal = &stop_signal};
     UiResult result;
     if (ui_run(&settings, &opt, loaded, &options, &env, &result)) {
-        if (loaded) opt_destroy(&opt);
+        opt_destroy(opt);
         (void)fputs("error: failed to initialize the terminal UI\n", stderr);
         return 1;
     }
-    if (!result.have_run) return result.status;
-    return finish_run(&opt, &settings, cli->state_path, result.stop_reason, result.status, result.checkpoint_saved);
+    if (!result.have_run) {
+        opt_destroy(opt);
+        return result.status;
+    }
+    return finish_run(opt, &settings, cli->state_path, result.stop_reason, result.status, result.checkpoint_saved);
 }
 
 int main(int argc, char **argv) {
@@ -670,7 +613,7 @@ int main(int argc, char **argv) {
     if (cli.ui) return run_ui(&cli);
 
     Settings settings;
-    Opt opt;
+    Opt *opt = nullptr;
     char error[512];
     if (cli.continue_path) {
         if (checkpoint_load(cli.continue_path, &opt, &settings, error, sizeof(error))) {
@@ -679,13 +622,14 @@ int main(int argc, char **argv) {
         }
         if (cli.algorithm_set && cli.algorithm != settings.algorithm) {
             (void)fprintf(stderr, "error: checkpoint uses algorithm '%s'; resume it with the same --algorithm\n", algorithm_name(settings.algorithm));
-            opt_destroy(&opt);
+            opt_destroy(opt);
             return 2;
         }
-        if (cli.heuristic_set && cli.heuristic != opt.heuristic) {
+        const OptStatus loaded_status = opt_get_status(opt);
+        if (cli.heuristic_set && cli.heuristic != loaded_status.heuristic) {
             (void)fprintf(stderr, "error: checkpoint uses heuristic '%s'; resume it without --heuristic or select the same heuristic\n",
-                heuristic_name(opt.heuristic));
-            opt_destroy(&opt);
+                heuristic_name(loaded_status.heuristic));
+            opt_destroy(opt);
             return 2;
         }
     } else {
@@ -725,34 +669,35 @@ int main(int argc, char **argv) {
             (void)fprintf(stderr, "warning: --gpu unavailable (%s); using CPU evaluator\n", error);
     }
     if (cli.continue_path && cli.gpu_set &&
-        evaluator_gpu_init(&opt.evaluator, error, sizeof(error))) {
+        opt_enable_gpu(opt, error, sizeof(error))) {
         (void)fprintf(stderr, "warning: --gpu unavailable (%s); using CPU evaluator\n", error);
     }
 
-    const double start = monotonic_seconds();
+    const double start = runtime_monotonic_seconds();
     double last_report = start;
-    uint64_t last_report_steps = opt.total_steps;
+    uint64_t last_report_steps = opt_get_status(opt).total_steps;
     const char *stop_reason = nullptr;
     int exit_status = 0;
     double last_loss = NAN;
 
+    OptStatus status = opt_get_status(opt);
     (void)fprintf(stderr, "fissionopt: %s, algorithm=%s, heuristic=%s, seed=%" PRIu64 ", %dx%dx%d, neural-net=%s, gpu=%s, checkpoint=%s\n",
-        cli.continue_path ? "resumed" : "started", algorithm_name(settings.algorithm), heuristic_name(opt.heuristic), opt.seed,
+        cli.continue_path ? "resumed" : "started", algorithm_name(settings.algorithm), heuristic_name(status.heuristic), status.seed,
         settings.size_x, settings.size_y, settings.size_z,
-        opt.net ? "enabled" : "disabled", evaluator_gpu_enabled(&opt.evaluator) ? "OpenCL" : "off", cli.state_path);
+        status.neural_net_enabled ? "enabled" : "disabled", status.gpu_enabled ? "OpenCL" : "off", cli.state_path);
 
     if (stop_signal == SIGINT) stop_reason = "SIGINT";
     else if (stop_signal == SIGTERM) stop_reason = "SIGTERM";
-    else if (cli.oom_set && current_rss_mib() >= cli.oom_mib) stop_reason = "OOM limit";
+    else if (cli.oom_set && runtime_current_rss_mib() >= cli.oom_mib) stop_reason = "OOM limit";
 
     while (!stop_reason) {
-        if (opt_step(&opt, &last_loss)) {
+        if (opt_step(opt, &last_loss)) {
             stop_reason = "optimizer error";
             exit_status = 1;
             break;
         }
-        const double now = monotonic_seconds();
-        const double rss_mib = current_rss_mib();
+        const double now = runtime_monotonic_seconds();
+        const double rss_mib = runtime_current_rss_mib();
 
         if (stop_signal)
             stop_reason = stop_signal == SIGINT ? "SIGINT" : "SIGTERM";
@@ -761,20 +706,21 @@ int main(int argc, char **argv) {
         else if (cli.oom_set && rss_mib >= cli.oom_mib)
             stop_reason = "OOM limit";
 
-        if (now - last_report >= 5.0 || opt.total_steps - last_report_steps >= 100000U) {
+        status = opt_get_status(opt);
+        if (now - last_report >= 5.0 || status.total_steps - last_report_steps >= 100000U) {
             if (isfinite(last_loss))
                 (void)fprintf(stderr, "progress: heuristic=%s step=%" PRIu64 " evaluations=%" PRIu64 " episode=%d stage=%d iteration=%d rss=%.1f MiB loss=%.9g\n",
-                    heuristic_name(opt.heuristic), opt.total_steps, opt.total_evaluations,
-                    opt.n_episode, opt.n_stage, opt.n_iteration, rss_mib, last_loss);
+                    heuristic_name(status.heuristic), status.total_steps, status.total_evaluations,
+                    status.episode, status.stage, status.iteration, rss_mib, last_loss);
             else
                 (void)fprintf(stderr, "progress: heuristic=%s step=%" PRIu64 " evaluations=%" PRIu64 " episode=%d stage=%d iteration=%d rss=%.1f MiB\n",
-                    heuristic_name(opt.heuristic), opt.total_steps, opt.total_evaluations,
-                    opt.n_episode, opt.n_stage, opt.n_iteration, rss_mib);
+                    heuristic_name(status.heuristic), status.total_steps, status.total_evaluations,
+                    status.episode, status.stage, status.iteration, rss_mib);
 
             last_report = now;
-            last_report_steps = opt.total_steps;
+            last_report_steps = status.total_steps;
         }
     }
 
-    return finish_run(&opt, &settings, cli.state_path, stop_reason, exit_status, false);
+    return finish_run(opt, &settings, cli.state_path, stop_reason, exit_status, false);
 }

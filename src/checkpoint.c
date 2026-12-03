@@ -1,4 +1,5 @@
-#include "fission.h"
+#include "checkpoint.h"
+#include "optimizer_internal.h"
 #include "platform.h"
 
 #include <errno.h>
@@ -219,8 +220,10 @@ static bool sample_limits_match(const Sample *sample, const Settings *settings, 
     return true;
 }
 
-int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error, size_t error_size) {
-    if (!path || !opt || !settings) return -1;
+int checkpoint_load(const char *path, Opt **out, Settings *settings, char *error, size_t error_size) {
+    if (!out || !path || !settings) return -1;
+    *out = nullptr;
+    Opt *opt = nullptr;
     FILE *f = fopen(path, "rb");
     if (!f) {
         if (error && error_size) (void)snprintf(error, error_size, "cannot open checkpoint '%s': %s", path, strerror(errno));
@@ -285,21 +288,19 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         }
     }
     *settings = stored_settings;
-    if (opt_init_heuristic(opt, settings, meta.seed, (Heuristic)meta.heuristic)) {
+    if (opt_init_heuristic(&opt, settings, meta.seed, (Heuristic)meta.heuristic)) {
         if (error && error_size) (void)snprintf(error, error_size, "cannot allocate optimizer while loading checkpoint '%s'", path);
         goto done;
     }
     if (meta.max_converge != opt->max_converge ||
         population_count != (uint64_t)opt->population_count) {
         if (error && error_size) (void)snprintf(error, error_size, "checkpoint optimizer dimensions or convergence settings are inconsistent");
-        opt_destroy(opt);
         goto done;
     }
     if (allowed_count != (uint64_t)opt->allowed_count ||
         opt->allowed_count > SIZE_MAX / sizeof(*opt->allowed_coords) ||
         read_exact(f, opt->allowed_coords, opt->allowed_count * sizeof(*opt->allowed_coords))) {
         if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' has an invalid coordinate permutation", path);
-        opt_destroy(opt);
         goto done;
     }
     if (is_tabu) {
@@ -307,14 +308,12 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
             read_exact(f, opt->tabu_tile, opt->tabu_capacity * sizeof(*opt->tabu_tile)) ||
             read_exact(f, opt->tabu_until, opt->tabu_capacity * sizeof(*opt->tabu_until))) {
             if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' has truncated Tabu Search memory", path);
-            opt_destroy(opt);
-            goto done;
+                goto done;
         }
         for (size_t i = 0; i < opt->tabu_capacity; ++i) {
             if (opt->tabu_tile[i] < 0 || opt->tabu_tile[i] >= settings_overhaul_tile_end(settings)) {
                 if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' contains an invalid tabu tile", path);
-                opt_destroy(opt);
-                goto done;
+                        goto done;
             }
         }
     }
@@ -327,7 +326,6 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
     uint8_t *seen = calloc(opt->allowed_count, sizeof(*seen));
     if (!seen) {
         if (error && error_size) (void)snprintf(error, error_size, "cannot validate checkpoint coordinates");
-        opt_destroy(opt);
         goto done;
     }
     bool coordinates_valid = true;
@@ -347,7 +345,6 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
     free(seen);
     if (!coordinates_valid) {
         if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' contains invalid optimizer coordinates", path);
-        opt_destroy(opt);
         goto done;
     }
     const size_t volume = (size_t)settings->size_x * (size_t)settings->size_y * (size_t)settings->size_z;
@@ -361,25 +358,21 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         read_exact(f, opt->best.state, volume * sizeof(*opt->best.state)) ||
         read_exact(f, &best_metrics, sizeof(best_metrics))) {
         if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' is truncated", path);
-        opt_destroy(opt);
         goto done;
     }
     for (size_t i = 0; i < volume; ++i) {
         if (opt->parent.state[i] < 0 || opt->parent.state[i] >= settings_overhaul_tile_end(settings) ||
             opt->best.state[i] < 0 || opt->best.state[i] >= settings_overhaul_tile_end(settings)) {
             if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' contains an invalid tile ID", path);
-            opt_destroy(opt);
-            goto done;
+                goto done;
         }
     }
     if (!sample_limits_match(&opt->parent, settings, volume)) {
         if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' has inconsistent parent block-limit counters", path);
-        opt_destroy(opt);
         goto done;
     }
     if (!sample_limits_match(&opt->best, settings, volume)) {
         if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' has inconsistent best-design block-limit counters", path);
-        opt_destroy(opt);
         goto done;
     }
     for (size_t i = 0; i < opt->population_count; ++i) {
@@ -388,21 +381,18 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
             read_exact(f, opt->population[i].source_limit, sizeof(opt->population[i].source_limit)) ||
             read_exact(f, opt->population[i].state, volume * sizeof(*opt->population[i].state))) {
             if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' has a truncated MGA population", path);
-            opt_destroy(opt);
-            goto done;
+                goto done;
         }
         for (size_t j = 0; j < volume; ++j) {
             if (opt->population[i].state[j] < 0 || opt->population[i].state[j] >= settings_overhaul_tile_end(settings)) {
                 if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' contains an invalid MGA tile ID", path);
-                opt_destroy(opt);
-                goto done;
+                        goto done;
             }
         }
         if (!sample_limits_match(&opt->population[i], settings, volume) ||
-            evaluator_run(&opt->evaluator, opt->population[i].state, &opt->population[i].value)) {
+            evaluator_run(opt->evaluator, opt->population[i].state, &opt->population[i].value)) {
             if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' contains an invalid MGA population member", path);
-            opt_destroy(opt);
-            goto done;
+                goto done;
         }
     }
     const double best_metric_values[] = {
@@ -414,8 +404,7 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
     for (size_t i = 0; i < sizeof(best_metric_values) / sizeof(best_metric_values[0]); ++i) {
         if (!isfinite(best_metric_values[i])) {
             if (error && error_size) (void)snprintf(error, error_size, "checkpoint '%s' contains invalid best-design metrics", path);
-            opt_destroy(opt);
-            goto done;
+                goto done;
         }
     }
     if (has_net) {
@@ -424,14 +413,12 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
         opt->net = nullptr;
         if (net_load(f, &opt->net, expected_features) || net_configure_map(opt->net, settings)) {
             if (error && error_size) (void)snprintf(error, error_size, "cannot restore neural network model or feature map from checkpoint '%s'", path);
-            opt_destroy(opt);
-            goto done;
+                goto done;
         }
     }
-    if (evaluator_run(&opt->evaluator, opt->parent.state, &opt->parent.value) ||
-        evaluator_run(&opt->evaluator, opt->best.state, &opt->best.value)) {
+    if (evaluator_run(opt->evaluator, opt->parent.state, &opt->parent.value) ||
+        evaluator_run(opt->evaluator, opt->best.state, &opt->best.value)) {
         if (error && error_size) (void)snprintf(error, error_size, "cannot evaluate restored checkpoint state '%s'", path);
-        opt_destroy(opt);
         goto done;
     }
 
@@ -462,5 +449,10 @@ int checkpoint_load(const char *path, Opt *opt, Settings *settings, char *error,
     status = 0;
 done:
     fclose(f);
+    if (status == 0) {
+        *out = opt;
+        opt = nullptr;
+    }
+    opt_destroy(opt);
     return status;
 }
