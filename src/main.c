@@ -13,6 +13,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 #define DEFAULT_STATE_PATH "fissionopt.state"
 #define DEFAULT_SEED UINT64_C(5489)
@@ -43,9 +47,90 @@ typedef struct {
 
 static volatile sig_atomic_t stop_signal = 0;
 static bool preview_use_color = false;
+static char cli_command_buffer[64];
+static size_t cli_command_length = 0U;
+static bool cli_command_input_closed = false;
 
 static void signal_handler(int signo) {
     stop_signal = signo;
+}
+
+static bool cli_poll_command(char *command, size_t command_size) {
+    if (!command || command_size == 0U || cli_command_input_closed) return false;
+    int ch = -1;
+#ifdef _WIN32
+    if (!_kbhit()) return false;
+    ch = _getch();
+    if (ch != '\r' && ch != '\n' && ch != '\b' && ch != 0 && ch != 0xe0) {
+        (void)fputc(ch, stdout);
+        (void)fflush(stdout);
+    }
+#else
+    struct pollfd input = {.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
+    if (poll(&input, 1U, 0) <= 0) return false;
+    if (!(input.revents & (POLLIN | POLLHUP))) return false;
+    unsigned char byte = 0U;
+    const ssize_t count = read(STDIN_FILENO, &byte, 1U);
+    if (count <= 0) {
+        if (count == 0) cli_command_input_closed = true;
+        return false;
+    }
+    ch = (int)byte;
+#endif
+    if (ch == '\r' || ch == '\n') {
+#ifdef _WIN32
+        (void)fputc('\n', stdout);
+        (void)fflush(stdout);
+#endif
+        cli_command_buffer[cli_command_length] = '\0';
+        size_t first = 0U;
+        while (cli_command_buffer[first] == ' ' || cli_command_buffer[first] == '\t') ++first;
+        size_t last = cli_command_length;
+        while (last > first && (cli_command_buffer[last - 1U] == ' ' ||
+                cli_command_buffer[last - 1U] == '\t')) --last;
+        const size_t length = last - first;
+        if (length == 0U) {
+            cli_command_length = 0U;
+            return false;
+        }
+        const size_t copy = length < command_size - 1U ? length : command_size - 1U;
+        memcpy(command, &cli_command_buffer[first], copy);
+        command[copy] = '\0';
+        cli_command_length = 0U;
+        return true;
+    }
+    if (ch == '\b' || ch == 0x7f) {
+        if (cli_command_length) {
+            --cli_command_length;
+#ifdef _WIN32
+            (void)fputs("\b \b", stdout);
+            (void)fflush(stdout);
+#endif
+        }
+    } else if (ch >= 0x20 && ch < 0x7f &&
+            cli_command_length + 1U < sizeof(cli_command_buffer)) {
+        cli_command_buffer[cli_command_length++] = (char)ch;
+    }
+    return false;
+}
+
+static void cli_handle_command(Opt *opt, Settings *settings) {
+    char command[64];
+    if (!cli_poll_command(command, sizeof(command))) return;
+    if (!strcmp(command, "power") || !strcmp(command, "p")) {
+        if (opt_switch_to_power(opt, settings)) {
+            (void)fputs("fissionopt: power switch is available only during a pre-overhaul efficiency run, and only once\n", stderr);
+            return;
+        }
+        const OptStatus status = opt_get_status(opt);
+        (void)fprintf(stderr,
+            "fissionopt: switched to power optimisation; efficiency floor = %.10g%% (best efficiency at step %" PRIu64 ")\n",
+            status.efficiency_floor * 100.0, status.total_steps);
+    } else if (!strcmp(command, "help")) {
+        (void)fputs("CLI run commands: power (or p) switches a pre-overhaul efficiency run to power while preserving the current best efficiency; help lists commands.\n", stderr);
+    } else {
+        (void)fprintf(stderr, "fissionopt: unknown run command '%s' (type help for commands)\n", command);
+    }
 }
 
 static Algorithm cli_fuel_algorithm(const CliOptions *options) {
@@ -91,6 +176,9 @@ static void print_help(FILE *stream) {
         "Output:\n"
         "  Progress, diagnostics, the best layer-by-layer reactor preview, and the\n"
         "  final metrics summary are written to stderr.\n"
+        "  During a pre-overhaul efficiency run, type 'power' and press Enter to\n"
+        "  switch to power optimisation while enforcing the best efficiency\n"
+        "  reached so far. Type 'help' for the runtime command.\n"
         "  SIGINT and SIGTERM request a safe-boundary checkpoint and final output.\n\n"
         "Examples:\n"
         "  fissionopt --ini reactor.ini --timeout 3600\n"
@@ -685,6 +773,13 @@ int main(int argc, char **argv) {
         cli.continue_path ? "resumed" : "started", algorithm_name(settings.algorithm), heuristic_name(status.heuristic), status.seed,
         settings.size_x, settings.size_y, settings.size_z,
         status.neural_net_enabled ? "enabled" : "disabled", status.gpu_enabled ? "OpenCL" : "off", cli.state_path);
+    if (status.power_mode) {
+        (void)fprintf(stderr, "fissionopt: power objective with efficiency floor %.10g%%\n",
+            status.efficiency_floor * 100.0);
+    } else if (settings.algorithm == ALGORITHM_PRE_OVERHAUL &&
+            settings.goal == GOAL_EFFICIENCY) {
+        (void)fputs("fissionopt: type 'power' then Enter to switch to power while preserving current best efficiency\n", stderr);
+    }
 
     if (stop_signal == SIGINT) stop_reason = "SIGINT";
     else if (stop_signal == SIGTERM) stop_reason = "SIGTERM";
@@ -698,6 +793,8 @@ int main(int argc, char **argv) {
         }
         const double now = runtime_monotonic_seconds();
         const double rss_mib = runtime_current_rss_mib();
+
+        cli_handle_command(opt, &settings);
 
         if (stop_signal)
             stop_reason = stop_signal == SIGINT ? "SIGINT" : "SIGTERM";

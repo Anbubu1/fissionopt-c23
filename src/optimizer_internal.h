@@ -40,6 +40,8 @@ struct Opt {
     uint64_t total_steps;
     uint64_t total_evaluations;
     Heuristic heuristic;
+    bool efficiency_floor_enabled;
+    double efficiency_floor;
     double sa_temperature;
     double sa_initial_temperature;
     uint64_t sa_stagnation;

@@ -43,7 +43,8 @@ OBJECTS     := $(APP_SOURCES:%=$(BUILD_DIR)/%.o) $(BUILD_DIR)/ini.o
 TEST_TARGET := $(BUILD_DIR)/test_core
 TEST_OBJECTS := $(BUILD_DIR)/settings.o $(BUILD_DIR)/evaluation.o \
 	$(BUILD_DIR)/rng.o $(BUILD_DIR)/tile.o $(BUILD_DIR)/evaluator.o \
-	$(BUILD_DIR)/overhaul.o $(BUILD_DIR)/gpu.o $(BUILD_DIR)/test_core.o
+	$(BUILD_DIR)/overhaul.o $(BUILD_DIR)/gpu.o $(BUILD_DIR)/opt.o \
+	$(BUILD_DIR)/net.o $(BUILD_DIR)/test_core.o
 
 .PHONY: all clean deps check-deps check test install windows windows-binary benchmark
 all: $(TARGET)

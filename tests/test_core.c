@@ -1,9 +1,11 @@
 #include "evaluation.h"
 #include "evaluator.h"
+#include "optimizer.h"
 #include "rng.h"
 #include "settings.h"
 #include "tile.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -119,10 +121,39 @@ static int test_evaluator(Algorithm algorithm) {
     return 0;
 }
 
+static int test_efficiency_to_power_switch(void) {
+    Settings settings;
+    test_settings(&settings);
+    settings.goal = GOAL_EFFICIENCY;
+
+    Opt *opt = nullptr;
+    CHECK(opt_init_heuristic(&opt, &settings, UINT64_C(1234), HEURISTIC_SA) == 0);
+    const OptStatus before = opt_get_status(opt);
+    const double efficiency_floor = before.best->value.efficiency;
+    CHECK(isfinite(efficiency_floor));
+
+    CHECK(opt_switch_to_power(opt, &settings) == 0);
+    CHECK(settings.goal == GOAL_POWER);
+    const OptStatus switched = opt_get_status(opt);
+    CHECK(switched.power_mode);
+    CHECK(switched.efficiency_floor == efficiency_floor);
+    CHECK(switched.best->value.efficiency >= efficiency_floor);
+    CHECK(opt_switch_to_power(opt, &settings) != 0);
+
+    for (int i = 0; i < 8; ++i) {
+        CHECK(opt_step(opt, nullptr) == 0);
+        const OptStatus status = opt_get_status(opt);
+        CHECK(status.best->value.efficiency >= efficiency_floor);
+    }
+    opt_destroy(opt);
+    return 0;
+}
+
 int main(void) {
     if (test_settings_and_tiles() || test_rng() || test_samples() ||
         test_evaluator(ALGORITHM_PRE_OVERHAUL) ||
-        test_evaluator(ALGORITHM_OVERHAUL))
+        test_evaluator(ALGORITHM_OVERHAUL) ||
+        test_efficiency_to_power_switch())
         return 1;
 
     (void)puts("core tests passed");

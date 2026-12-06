@@ -125,6 +125,26 @@ static bool evaluation_feasible(const Settings *settings, const Evaluation *valu
     return false;
 }
 
+static bool optimizer_feasible(const Opt *opt, const Evaluation *value) {
+    return evaluation_feasible(opt->settings, value) &&
+        (!opt->efficiency_floor_enabled || value->efficiency >= opt->efficiency_floor);
+}
+
+static double pre_overhaul_constraint_violation(const Opt *opt,
+        const Evaluation *value) {
+    const Settings *settings = opt->settings;
+    double violation = 0.0;
+    if (settings->ensure_heat_neutral && value->net_heat > 0.0) {
+        const double scale = fmax(settings->fuel_base_heat, value->heat);
+        violation += value->net_heat / scale;
+    }
+    if (opt->efficiency_floor_enabled && value->efficiency < opt->efficiency_floor) {
+        const double scale = fmax(fabs(opt->efficiency_floor), 1e-12);
+        violation += (opt->efficiency_floor - value->efficiency) / scale;
+    }
+    return violation;
+}
+
 static double pre_overhaul_raw_fitness(const Settings *settings, const Evaluation *value) {
     switch (settings->goal) {
         case GOAL_BREEDER:
@@ -184,6 +204,14 @@ static double pre_overhaul_current_fitness(const Settings *settings,
         value->net_heat / scale * infeasibility_penalty;
 }
 
+static double pre_overhaul_constrained_current_fitness(const Opt *opt,
+        const Evaluation *value, double infeasibility_penalty) {
+    const double score = pre_overhaul_raw_fitness(opt->settings, value);
+    const double violation = pre_overhaul_constraint_violation(opt, value);
+    if (violation <= 0.0) return pre_overhaul_feasible_fitness(opt->settings, value);
+    return score - violation * (1.0 + fabs(score)) * infeasibility_penalty;
+}
+
 /* The Overhaul MLP score rewards flux, then penalises heat and shield violations. */
 static double overhaul_current_fitness(const Settings *settings,
         const Evaluation *value, double infeasibility_penalty) {
@@ -208,8 +236,11 @@ static double current_fitness(Opt *opt, const Sample *sample) {
 
     switch (opt->settings->algorithm) {
         case ALGORITHM_PRE_OVERHAUL:
-            return pre_overhaul_current_fitness(opt->settings, &sample->value,
-                opt->infeasibility_penalty);
+            return opt->efficiency_floor_enabled
+                ? pre_overhaul_constrained_current_fitness(opt, &sample->value,
+                    opt->infeasibility_penalty)
+                : pre_overhaul_current_fitness(opt->settings, &sample->value,
+                    opt->infeasibility_penalty);
         case ALGORITHM_OVERHAUL:
             return overhaul_current_fitness(opt->settings, &sample->value,
                 opt->infeasibility_penalty);
@@ -438,13 +469,12 @@ static int restart(Opt *opt) {
 
 static double pre_overhaul_heuristic_fitness(const Opt *opt, const Evaluation *value) {
     const double score = pre_overhaul_raw_fitness(opt->settings, value);
-    if (!pre_overhaul_feasible(opt->settings, value)) {
-        const double scale = fmax(opt->settings->fuel_base_heat, value->heat);
-        const double violation = fmax(0.0, value->net_heat) / scale;
+    if (!optimizer_feasible(opt, value)) {
         const double stagnation = opt->max_converge > 0
             ? fmin(1.0, (double)opt->n_converge / (double)opt->max_converge)
             : 0.0;
         const double penalty = 2.0 + 8.0 * stagnation;
+        const double violation = pre_overhaul_constraint_violation(opt, value);
         return score - violation * (1.0 + fabs(score)) * penalty;
     }
     return pre_overhaul_feasible_fitness(opt->settings, value);
@@ -495,7 +525,7 @@ static double secondary_waste(const Settings *settings, const Evaluation *value)
 }
 
 static int consider_cleaned_best(Opt *opt, const Sample *cleaned) {
-    if (!evaluation_feasible(opt->settings, &cleaned->value)) return 0;
+    if (!optimizer_feasible(opt, &cleaned->value)) return 0;
 
     const double candidate_score = raw_fitness(opt, &cleaned->value);
     const double best_score = raw_fitness(opt, &opt->best.value);
@@ -1411,6 +1441,52 @@ int opt_enable_gpu(Opt *opt, char *error, size_t error_size) {
         : -1;
 }
 
+int opt_switch_to_power(Opt *opt, Settings *settings) {
+    if (!opt || !settings || opt->settings != settings ||
+        settings->algorithm != ALGORITHM_PRE_OVERHAUL ||
+        settings->goal != GOAL_EFFICIENCY || opt->efficiency_floor_enabled ||
+        !isfinite(opt->best.value.efficiency)) return -1;
+
+    const double floor = opt->best.value.efficiency;
+    Net *replacement_net = nullptr;
+    Pcg32 replacement_rng = opt->rng;
+    if (opt->net) {
+        const size_t feature_count = net_feature_count(opt->net);
+        if (feature_count == 0U || feature_count > (size_t)INT32_MAX ||
+            net_create(&replacement_net, (int)feature_count, &replacement_rng) ||
+            net_configure_map(replacement_net, settings) ||
+            net_append_trajectory(replacement_net, &opt->parent, settings)) {
+            net_destroy(replacement_net);
+            return -1;
+        }
+    }
+
+    settings->goal = GOAL_POWER;
+    opt->efficiency_floor_enabled = true;
+    opt->efficiency_floor = floor;
+    if (replacement_net) {
+        net_destroy(opt->net);
+        opt->net = replacement_net;
+        opt->rng = replacement_rng;
+        opt->n_stage = 0;
+        opt->n_iteration = 0;
+        opt->n_converge = 0;
+        opt->infeasibility_penalty = 0.0;
+        opt->inference_failed = false;
+        opt->loss_pos = 0U;
+        opt->loss_count = 0U;
+        memset(opt->loss_history, 0, sizeof(opt->loss_history));
+    }
+    opt->parent_fitness = opt->heuristic == HEURISTIC_MLP
+        ? current_fitness(opt, &opt->parent)
+        : heuristic_fitness(opt, &opt->parent);
+    opt->sa_stagnation = 0U;
+    opt->sa_window_steps = 0U;
+    opt->sa_window_accepted = 0U;
+    opt->best_changed = true;
+    return 0;
+}
+
 OptStatus opt_get_status(const Opt *opt) {
     if (!opt) return (OptStatus){};
     return (OptStatus){
@@ -1425,6 +1501,8 @@ OptStatus opt_get_status(const Opt *opt) {
         .stage = opt->n_stage,
         .iteration = opt->n_iteration,
         .heuristic = opt->heuristic,
+        .power_mode = opt->efficiency_floor_enabled,
+        .efficiency_floor = opt->efficiency_floor,
         .neural_net_enabled = opt->net != nullptr,
         .gpu_enabled = evaluator_gpu_enabled(opt->evaluator),
         .accessibility_profile_enabled = opt->evaluator &&
@@ -1732,7 +1810,7 @@ static int opt_step_tabu(Opt *opt) {
     for (size_t attempt = 0U; attempt < batch_count; ++attempt) {
         candidate = &opt->batch_candidates[attempt];
         const double fitness = heuristic_fitness(opt, candidate);
-        const bool aspiration = evaluation_feasible(opt->settings, &candidate->value) &&
+        const bool aspiration = optimizer_feasible(opt, &candidate->value) &&
             raw_fitness(opt, &candidate->value) > global_best_raw &&
             fitness > global_best_fitness;
         const bool blocked = !aspiration && tabu_candidate_blocked(opt, candidate);
@@ -1856,11 +1934,11 @@ int opt_step(Opt *opt, double *loss_out) {
             if (opt->inference_failed && restart(opt)) return -1;
             net_new_trajectory(opt->net);
             if (net_append_trajectory(opt->net, &opt->parent, s)) return -1;
-        } else if (evaluation_feasible(opt->settings, &opt->parent.value) || opt->infeasibility_penalty > 1e8) {
+        } else if (optimizer_feasible(opt, &opt->parent.value) || opt->infeasibility_penalty > 1e8) {
             opt->infeasibility_penalty = 0.0;
             if (opt->net) {
                 opt->n_stage = -2;
-                const double target = evaluation_feasible(opt->settings, &opt->parent.value) ? raw_fitness(opt, &opt->parent.value) : 0.0;
+                const double target = optimizer_feasible(opt, &opt->parent.value) ? raw_fitness(opt, &opt->parent.value) : 0.0;
                 if (net_finish_trajectory(opt->net, target)) return -1;
                 opt->n_iteration = (int)((net_trajectory_length(opt->net) * (size_t)FISSION_N_EPOCH +
                     (size_t)FISSION_N_MINIBATCH - 1U) / (size_t)FISSION_N_MINIBATCH);
@@ -1879,7 +1957,7 @@ int opt_step(Opt *opt, double *loss_out) {
     }
 
     if (!opt->n_episode && !opt->n_stage && !opt->n_iteration &&
-        evaluation_feasible(opt->settings, &opt->parent.value)) {
+        optimizer_feasible(opt, &opt->parent.value)) {
         if (update_best(opt, &opt->parent) < 0) return -1;
     }
 

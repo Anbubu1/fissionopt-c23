@@ -919,7 +919,7 @@ static const char *overhaul_ui_code(int tile, char code[4]) {
 
 typedef enum { RUN_IDLE, RUN_RUNNING, RUN_PAUSED, RUN_DONE } RunState;
 typedef enum { R_SECTION, R_ACTION, R_BOOL, R_INT, R_DOUBLE, R_U64, R_ENUM, R_FUEL, R_COOL, R_OV_FUEL_PRESET } RowKind;
-typedef enum { A_NONE, A_RUN, A_STOP, A_SAVE, A_QUIT, A_ADD_FUEL, A_REMOVE_FUEL } Action;
+typedef enum { A_NONE, A_RUN, A_STOP, A_SAVE, A_QUIT, A_ADD_FUEL, A_REMOVE_FUEL, A_POWER } Action;
 enum { S_CONTROL, S_CORE, S_SEARCH, S_HEUR, S_COOL, S_LIMITS, S_COUNT };
 enum { TGT_SETTINGS, TGT_RUN };
 
@@ -1036,6 +1036,8 @@ static void build_rows(Ui *u) {
     add_section(u, S_CONTROL, "Control");
     add_action(u, "Run", A_RUN, "Start a new run, or pause / resume the active one (r).");
     add_action(u, "Stop run", A_STOP, "Stop the run, write the checkpoint and unlock the settings (s).");
+    add_action(u, "Switch to power (keep eff)", A_POWER,
+        "During a pre-overhaul efficiency run, switch the objective to power and preserve the best efficiency reached so far as a hard minimum (w).");
     add_action(u, "Save reactor.json", A_SAVE, "Export the best design for NC-Reactor-Planner (j).");
     add_action(u, "Quit", A_QUIT, "Stop any run, save the checkpoint and print the final report (q).");
 
@@ -1235,12 +1237,21 @@ static bool run_active(const Ui *u) {
     return u->state == RUN_RUNNING || u->state == RUN_PAUSED;
 }
 
+static bool power_switch_available(const Ui *u) {
+    if (!u->opt_alive || !run_active(u) || !u->run_settings ||
+        u->run_settings->algorithm != ALGORITHM_PRE_OVERHAUL ||
+        u->run_settings->goal != GOAL_EFFICIENCY) return false;
+    return !opt_get_status(u->opt).power_mode;
+}
+
 static bool row_locked(const Ui *u, const Row *r) {
     return run_active(u) && !r->live && r->kind != R_SECTION && r->kind != R_ACTION;
 }
 
 static void *row_ptr(Ui *u, const Row *r) {
-    return (char *)(r->target == TGT_RUN ? (void *)&u->run : (void *)&u->edit) + r->offset;
+    void *base = r->target == TGT_RUN ? (void *)&u->run :
+        (run_active(u) ? (void *)u->run_settings : (void *)&u->edit);
+    return (char *)base + r->offset;
 }
 
 static double row_get(Ui *u, const Row *r) {
@@ -1811,6 +1822,22 @@ static void action_quit(Ui *u) {
     u->quit = true;
 }
 
+static void action_power(Ui *u) {
+    if (!power_switch_available(u)) {
+        set_msg(u, true, "Power switch requires an active pre-overhaul efficiency run and can be used only once.");
+        return;
+    }
+    if (opt_switch_to_power(u->opt, u->run_settings)) {
+        set_msg(u, true, "Could not switch the optimiser to power mode.");
+        return;
+    }
+    u->edit.goal = GOAL_POWER;
+    history_reset(u);
+    const OptStatus status = opt_get_status(u->opt);
+    set_msg(u, false, "Power objective enabled; efficiency must remain at least %.4f%%.",
+        status.efficiency_floor * 100.0);
+}
+
 static const char *const save_names[15] = {
     "Water", "Redstone", "Quartz", "Gold", "Glowstone", "Lapis", "Diamond", "Helium",
     "Enderium", "Cryotheum", "Iron", "Emerald", "Copper", "Tin", "Magnesium"
@@ -1891,11 +1918,12 @@ static void run_slice(Ui *u) {
 
 static void draw_row(Ui *u, const Row *r, int x, int y, int w, bool sel) {
     Screen *s = &u->scr;
-    const bool fuel_action_unavailable = r->kind == R_ACTION &&
+    const bool action_unavailable = r->kind == R_ACTION &&
         ((run_active(u) && (r->action == A_ADD_FUEL || r->action == A_REMOVE_FUEL)) ||
          (r->action == A_ADD_FUEL && u->edit.overhaul_fuel_count >= FISSION_MAX_OVERHAUL_FUELS) ||
-         (r->action == A_REMOVE_FUEL && u->edit.overhaul_fuel_count <= 1));
-    const bool dim = row_locked(u, r) || fuel_action_unavailable ||
+         (r->action == A_REMOVE_FUEL && u->edit.overhaul_fuel_count <= 1) ||
+         (r->action == A_POWER && !power_switch_available(u)));
+    const bool dim = row_locked(u, r) || action_unavailable ||
         (r->relevant && !(r->relevant & HB(u->run.heuristic)));
     Style base = dim ? ST_DIM : ST_NORMAL;
     if (sel) base.attr |= ATTR_REV;
@@ -1919,6 +1947,8 @@ static void draw_row(Ui *u, const Row *r, int x, int y, int w, bool sel) {
         const char *label = r->label;
         if (r->action == A_RUN)
             label = u->state == RUN_RUNNING ? "Pause" : u->state == RUN_PAUSED ? "Resume" : u->opt_alive ? "Run (new)" : "Run";
+        else if (r->action == A_POWER && u->opt_alive && opt_get_status(u->opt).power_mode)
+            label = "Power mode active (efficiency floor set)";
         scr_printf(s, lx, y, base, "[ %s ]", label);
         return;
     }
@@ -2150,7 +2180,11 @@ static void draw_preview(Ui *u, int px, int py, int pw, int ph) {
         const double ov = objective_value(s, v, &olabel, &ounit);
         char num[48];
         fmt_group(num, sizeof(num), ov, 2);
-        if (have) scr_printf(sc, x, yy, ST_BOLD, "Objective: %s = %s %s", olabel, num, ounit);
+        if (have && status.power_mode)
+            scr_printf(sc, x, yy, ST_BOLD,
+                "Objective: %s = %s %s  (efficiency >= %.4f%%)",
+                olabel, num, ounit, status.efficiency_floor * 100.0);
+        else if (have) scr_printf(sc, x, yy, ST_BOLD, "Objective: %s = %s %s", olabel, num, ounit);
         else scr_printf(sc, x, yy, ST_WARN, "Waiting for the first feasible design...");
     } else {
         scr_printf(sc, x, yy, ST_DIM, "No run yet: press r (or choose Run) to start.");
@@ -2288,6 +2322,7 @@ static void draw_help(Ui *u, int rows, int cols) {
         "  Tab / Shift+Tab  next / previous section   Left/Right on a header folds it",
         "Run control",
         "  r run / pause / resume     p pause     s stop (writes the checkpoint)",
+        "  w switch efficiency -> power, preserving current best efficiency (pre-overhaul only)",
         "  c continue a finished run  j save reactor.json     q quit",
         "View",
         "  PgUp / PgDn or [ ] layer pages     v switch settings / preview (narrow)",
@@ -2311,7 +2346,7 @@ static void draw_help(Ui *u, int rows, int cols) {
         const char *line = overhaul && i == nl - 1 ?
             "Legend (Overhaul tile abbreviations and colors)" : lines[i];
         scr_text(s, x + 2, y + 1 + i, line,
-            (i == 0 || i == 8 || i == 10 || i == 13 || i == 16 || i == nl - 1) ? ST_HEAD : ST_NORMAL);
+            (i == 0 || i == 9 || i == 13 || i == 16 || i == nl - 1) ? ST_HEAD : ST_NORMAL);
     }
     const int colw = (w - 4) / 3;
     for (int t = 0; t < tile_count; ++t) {
@@ -2378,7 +2413,7 @@ static void draw_all(Ui *u) {
         scr_text(s, 1, rows - 2, "Type to filter  Up/Dn choose  Enter select  Backspace erase  Esc cancel", ST_DIM);
     else
         scr_text(s, 1, rows - 2, "Up/Dn select  Shift+Up/Dn skip 5  Ctrl+Up/Dn category  Left/Right change", ST_DIM);
-    scr_text(s, 1, rows - 1, "r run/pause  s stop  c cont  j json  PgUp/Dn layers  v view  ? help  q quit", ST_DIM);
+    scr_text(s, 1, rows - 1, "r run/pause  s stop  c cont  w power  j json  PgUp/Dn layers  v view  ? help  q quit", ST_DIM);
     if (u->help) draw_help(u, rows, cols);
     scr_flush(s);
 }
@@ -2443,6 +2478,7 @@ static void row_activate(Ui *u) {
         case R_ACTION:
             if (r->action == A_RUN) action_run(u);
             else if (r->action == A_STOP) action_stop(u);
+            else if (r->action == A_POWER) action_power(u);
             else if (r->action == A_SAVE) action_save_json(u);
             else if (r->action == A_QUIT) action_quit(u);
             else if (r->action == A_ADD_FUEL) add_overhaul_fuel(u, nullptr, nullptr);
@@ -2525,6 +2561,7 @@ static void handle_key(Ui *u, int k) {
         case 'r': case 'R': action_run(u); break;
         case 'p': case 'P': pause_toggle(u); break;
         case 's': case 'S': action_stop(u); break;
+        case 'w': case 'W': action_power(u); break;
         case 'c': case 'C': continue_run(u); break;
         case 'j': case 'J': action_save_json(u); break;
         case 'v': case 'V': u->view = !u->view; break;

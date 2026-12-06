@@ -74,6 +74,12 @@ checkpoint is written. The RSS limit is a soft cap: one optimizer step can
 briefly exceed it before the next check. On Linux, RSS is read from
 `/proc/self/statm`.
 
+During a CLI run whose pre-overhaul objective is `efficiency`, type `power`
+and press Enter to switch the active run to power optimisation. The best
+efficiency reached at that point becomes a hard minimum for subsequent best
+designs. Type `help` during a run to show the runtime commands. This switch is
+available only for pre-overhaul runs and can be made once per run.
+
 Useful options:
 
 | Option | Purpose |
@@ -138,19 +144,24 @@ to disable network guidance and avoid those allocations.
 
 The UI shows editable settings, run status, objective metrics, a best-layout
 preview and (for MLP) training loss. Arrow keys navigate and change settings;
-Enter edits a value directly. Main controls are:
+Enter edits a value directly. During a pre-overhaul efficiency run, select
+**Switch to power (keep efficiency)** or press `w` to change the objective to
+power while enforcing the best efficiency reached so far as a hard minimum.
+The captured efficiency floor is shown beside the objective and is saved in
+checkpoints. Main controls are:
 
 | Key | Action |
 |---|---|
 | `r` | Start, pause or resume a run |
 | `p` | Pause |
+| `w` | Switch a pre-overhaul efficiency run to power, keeping its current best efficiency as a minimum |
 | `s` | Stop and checkpoint |
 | `c` | Continue a finished run |
 | `j` | Export `reactor.json` (pre-overhaul only) |
 | `q` | Quit |
 | `?` | Show key help and the tile legend |
 
-Settings are locked while a run is active. UI preferences are saved separately
+Settings are locked while a run is active, except for the live efficiency-to-power switch. UI preferences are saved separately
 for each ruleset under `${XDG_CONFIG_HOME:-$HOME/.config}/fissionopt/` on Linux
 or the user's roaming application-data directory on Windows.
 
@@ -164,7 +175,7 @@ Checkpoints store settings, optimizer state, random-generator state and any
 heuristic-specific data. The binary format is versioned but ABI-dependent;
 use a compatible build on the same architecture and ABI. Do not assume that a
 checkpoint can be moved between Linux and Windows or between different
-compiler/ABI combinations. This version writes checkpoint format 11.
+compiler/ABI combinations. This version writes checkpoint format 12.
 
 `make benchmark` runs the four search strategies with CPU evaluation and then
 with `--gpu`, using the small benchmark configuration. Each run has a 600-second

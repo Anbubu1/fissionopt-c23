@@ -18,6 +18,8 @@ typedef struct {
     int stage;
     int iteration;
     Heuristic heuristic;
+    bool power_mode;
+    double efficiency_floor;
     bool neural_net_enabled;
     bool gpu_enabled;
     bool accessibility_profile_enabled;
@@ -35,6 +37,8 @@ typedef struct {
     const Settings *settings, uint64_t seed, Heuristic heuristic, bool use_gpu,
     char *gpu_error, size_t gpu_error_size);
 [[nodiscard]] int opt_enable_gpu(Opt *opt, char *error, size_t error_size);
+/* Switch a pre-overhaul efficiency run to power while preserving its current best efficiency. */
+[[nodiscard]] int opt_switch_to_power(Opt *opt, Settings *settings);
 void opt_destroy(Opt *opt);
 [[nodiscard]] int opt_step(Opt *opt, double *loss_out);
 /* The returned sample and history remain owned by Opt and are valid until it changes or is destroyed. */

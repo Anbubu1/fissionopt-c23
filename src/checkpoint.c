@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CHECKPOINT_VERSION 11U
+#define CHECKPOINT_VERSION 12U
 
 static const unsigned char checkpoint_magic[8] = {'F','I','S','S','I','O','N','\0'};
 
@@ -30,6 +30,8 @@ typedef struct {
     uint8_t inference_failed;
     uint8_t best_changed;
     uint8_t heuristic;
+    uint8_t efficiency_floor_enabled;
+    double efficiency_floor;
     uint64_t seed;
     double sa_temperature;
     double sa_initial_temperature;
@@ -98,6 +100,8 @@ int checkpoint_save(const char *path, const Opt *opt, const Settings *settings, 
     meta.inference_failed = (uint8_t)opt->inference_failed;
     meta.best_changed = (uint8_t)opt->best_changed;
     meta.heuristic = (uint8_t)opt->heuristic;
+    meta.efficiency_floor_enabled = (uint8_t)opt->efficiency_floor_enabled;
+    meta.efficiency_floor = opt->efficiency_floor;
     meta.seed = opt->seed;
     meta.sa_temperature = opt->sa_temperature;
     meta.sa_initial_temperature = opt->sa_initial_temperature;
@@ -257,6 +261,11 @@ int checkpoint_load(const char *path, Opt **out, Settings *settings, char *error
     if (has_net > 1U || meta.heuristic > (uint8_t)HEURISTIC_TABU ||
         (bool)has_net != ((Heuristic)meta.heuristic == HEURISTIC_MLP && stored_settings.use_neural_net) ||
         population_count != (is_mga ? FISSION_MGA_POPULATION : 0U) ||
+        meta.efficiency_floor_enabled > 1U || !isfinite(meta.efficiency_floor) ||
+        (meta.efficiency_floor_enabled &&
+            (stored_settings.algorithm != ALGORITHM_PRE_OVERHAUL ||
+             stored_settings.goal != GOAL_POWER || meta.efficiency_floor < 0.0)) ||
+        (!meta.efficiency_floor_enabled && meta.efficiency_floor != 0.0) ||
         !isfinite(meta.sa_temperature) || meta.sa_temperature < 0.0 ||
         !isfinite(meta.sa_initial_temperature) || meta.sa_initial_temperature < 0.0 ||
         ((Heuristic)meta.heuristic == HEURISTIC_SA &&
@@ -421,6 +430,12 @@ int checkpoint_load(const char *path, Opt **out, Settings *settings, char *error
         if (error && error_size) (void)snprintf(error, error_size, "cannot evaluate restored checkpoint state '%s'", path);
         goto done;
     }
+    if (meta.efficiency_floor_enabled &&
+        opt->best.value.efficiency < meta.efficiency_floor) {
+        if (error && error_size) (void)snprintf(error, error_size,
+            "checkpoint '%s' best design is below its stored efficiency floor", path);
+        goto done;
+    }
 
     opt->n_episode = meta.n_episode;
     opt->n_stage = meta.n_stage;
@@ -431,6 +446,8 @@ int checkpoint_load(const char *path, Opt **out, Settings *settings, char *error
     opt->parent_fitness = meta.parent_fitness;
     opt->inference_failed = meta.inference_failed != 0U;
     opt->best_changed = meta.best_changed != 0U;
+    opt->efficiency_floor_enabled = meta.efficiency_floor_enabled != 0U;
+    opt->efficiency_floor = meta.efficiency_floor;
     opt->sa_temperature = meta.sa_temperature;
     opt->sa_initial_temperature = meta.sa_initial_temperature;
     opt->sa_stagnation = meta.sa_stagnation;
