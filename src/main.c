@@ -462,13 +462,13 @@ static int print_preview_code(const Settings *s, int tile) {
     const char *value = preview_code_for(s, tile, code);
     if (!preview_use_color) return fprintf(stderr, "%s", value);
     if (s->algorithm == ALGORITHM_PRE_OVERHAUL) {
-        return fprintf(stderr, "\\x1b[38;2;%u;%u;%um%s\\x1b[0m",
+        return fprintf(stderr, "\x1b[38;2;%u;%u;%um%s\x1b[0m",
             (unsigned)pre_overhaul_tile_rgb(tile)[0],
             (unsigned)pre_overhaul_tile_rgb(tile)[1],
             (unsigned)pre_overhaul_tile_rgb(tile)[2], value);
     }
     const unsigned char *rgb = overhaul_tile_rgb(tile);
-    return fprintf(stderr, "\\x1b[38;2;%u;%u;%um%s\\x1b[0m",
+    return fprintf(stderr, "\x1b[38;2;%u;%u;%um%s\x1b[0m",
         (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2], value);
 }
 
